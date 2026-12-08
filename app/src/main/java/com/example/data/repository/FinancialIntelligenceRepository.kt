@@ -21,6 +21,8 @@ import com.example.data.model.MacroNewsItem
 import com.example.data.model.NewsCitation
 import com.example.data.model.SectorFlowItem
 import com.example.data.model.TickerQuote
+import com.example.data.network.FiiDiiLiveData
+import com.example.data.network.FiiDiiLiveFetcher
 import com.example.data.network.InvestorGainDetailSnapshot
 import com.example.data.network.InvestorGainIpoRecord
 import com.example.data.network.LiveDataFetcher
@@ -38,6 +40,7 @@ import java.util.Locale
 
 class FinancialIntelligenceRepository(
     val liveDataFetcher: LiveDataFetcher = LiveDataFetcher(),
+    val fiiDiiLiveFetcher: FiiDiiLiveFetcher = FiiDiiLiveFetcher(),
     val openRouterClient: OpenRouterClient = OpenRouterClient(),
     private val cache: TtlCache = TtlCache()
 ) {
@@ -1543,134 +1546,359 @@ class FinancialIntelligenceRepository(
         return reports to true
     }
 
-    // --- 5. Module D: FII / FPI in India Radar (Zero Hardcoded Figures, Strict 72h Freshness) ---
+    // --- 5. Module D: FII / FPI in India Radar (Live NSE + Multi-Portal Cash Tables + Fresh RSS) ---
 
     suspend fun getFiiDiiRadar(
         model: FreeLlmModel,
         forceRefresh: Boolean = false
     ): FiiDiiRadarSnapshot = coroutineScope {
         val todayIso = LiveDataFetcher.todayIstIso()
-        val cacheKey = "fii_dii_${todayIso}_${model.modelId}"
+        val cacheKey = "fii_dii_live_${todayIso}_${model.modelId}"
         cache.get<FiiDiiRadarSnapshot>(cacheKey, forceRefresh)?.let { return@coroutineScope it }
 
+        val liveTableDeferred = async {
+            withTimeoutOrNull(14_000L) {
+                fiiDiiLiveFetcher.fetchLiveFiiDiiData()
+            } ?: FiiDiiLiveData(emptyList())
+        }
         val flowNewsDeferred = async {
-            liveDataFetcher.fetchGoogleNewsRss(
-                query = "FII DII cash provisional crores NSE BSE India",
-                maxItems = 8,
-                maxAgeHours = STRICT_NEWS_AGE_HOURS
-            )
+            withTimeoutOrNull(9_000L) {
+                liveDataFetcher.fetchGoogleNewsRss(
+                    query = "\"FII\" OR \"DII\" OR \"FPI\" crores India cash market",
+                    maxItems = 8,
+                    maxAgeHours = 96L // Covers weekend + Friday provisional data cleanly
+                )
+            }.orEmpty()
         }
         val sectorNewsDeferred = async {
-            liveDataFetcher.fetchGoogleNewsRss(
-                query = "FPI FII buying selling India sectors stocks bulk block deal",
-                maxItems = 8,
-                maxAgeHours = STRICT_NEWS_AGE_HOURS
-            )
+            withTimeoutOrNull(9_000L) {
+                liveDataFetcher.fetchGoogleNewsRss(
+                    query = "FPI OR FII buying OR selling India sectors banking IT pharma auto",
+                    maxItems = 8,
+                    maxAgeHours = 120L
+                )
+            }.orEmpty()
+        }
+        val dealNewsDeferred = async {
+            withTimeoutOrNull(9_000L) {
+                liveDataFetcher.fetchGoogleNewsRss(
+                    query = "NSE OR BSE \"bulk deal\" OR \"block deal\" FII OR foreign fund India",
+                    maxItems = 6,
+                    maxAgeHours = 96L
+                )
+            }.orEmpty()
         }
 
-        val headlines = (flowNewsDeferred.await() + sectorNewsDeferred.await())
+        val liveData = liveTableDeferred.await()
+        val rssHeadlines = (flowNewsDeferred.await() + sectorNewsDeferred.await() + dealNewsDeferred.await())
             .distinctBy { it.title.lowercase() }
             .sortedByDescending { it.publishedAtMs }
             .take(12)
 
-        val snapshot = synthesizeFiiDiiRadar(headlines, model)
-        cache.put(cacheKey, snapshot)
+        val allCitations = (liveData.sourcesUsed + rssHeadlines)
+            .distinctBy { it.url }
+            .take(14)
+
+        val snapshot = synthesizeFiiDiiRadar(liveData, rssHeadlines, allCitations, model)
+        if (snapshot.periods.any { it.hasPublishedNumbers } || snapshot.headlines.isNotEmpty()) {
+            cache.put(cacheKey, snapshot)
+        }
         snapshot
     }
 
     private fun parseLiveCroreNumber(text: String, keyword: String): Double? {
         val pattern = Regex(
-            "$keyword[^\\d]{0,36}(sold|bought|net\\s+outflow|net\\s+inflow|sell|buy)?[^\\d]{0,18}(?:Rs\\.?|INR|₹)?\\s*([\\d,]+(?:\\.\\d+)?)\\s*(?:cr|crore)",
+            "$keyword[^\\d]{0,40}(sold|bought|net\\s+outflow|net\\s+inflow|sell|buy|pumped|pulled|offloaded)?[^\\d]{0,20}(?:Rs\\.?|INR|₹)?\\s*([\\d,]+(?:\\.\\d+)?)\\s*(?:cr|crore)",
             RegexOption.IGNORE_CASE
         )
         val match = pattern.find(text) ?: return null
         val action = match.groupValues[1].lowercase()
         val rawNum = match.groupValues[2].replace(",", "").toDoubleOrNull() ?: return null
-        val isNegative = action.contains("sold") || action.contains("sell") || action.contains("outflow")
+        val isNegative = action.contains("sold") || action.contains("sell") ||
+            action.contains("outflow") || action.contains("pulled") || action.contains("offloaded")
         return if (isNegative) -rawNum else rawNum
     }
 
-    private suspend fun synthesizeFiiDiiRadar(
-        headlines: List<NewsCitation>,
-        model: FreeLlmModel
-    ): FiiDiiRadarSnapshot {
-        fun dynamicRssOnlyFallback(): FiiDiiRadarSnapshot {
-            val combinedText = headlines.joinToString(" | ") { "${it.title} ${it.snippet}" }
+    private fun buildDeterministicFlowPeriods(
+        liveData: FiiDiiLiveData,
+        rssHeadlines: List<NewsCitation>
+    ): List<FiiDiiFlowPeriod> {
+        val rows = liveData.dailyRows
+        val latest = rows.firstOrNull()
+
+        // 1. Daily Period: Prefer NSE/Moneycontrol/Groww live session, else regex from fresh FII/DII headlines
+        val dailyPeriod = if (latest != null) {
+            val buySellNote = if (latest.fiiBuyCrores > 0.0 || latest.diiBuyCrores > 0.0) {
+                String.format(
+                    Locale.US,
+                    "%s (%s) • FII Buy ₹%,.0f Cr / Sell ₹%,.0f Cr | DII Buy ₹%,.0f Cr / Sell ₹%,.0f Cr",
+                    latest.sourceName,
+                    latest.dateDisplay,
+                    latest.fiiBuyCrores,
+                    latest.fiiSellCrores,
+                    latest.diiBuyCrores,
+                    latest.diiSellCrores
+                )
+            } else {
+                String.format(
+                    Locale.US,
+                    "%s (%s) • Live cash provisional net flows: FII %+,.2f Cr, DII %+,.2f Cr.",
+                    latest.sourceName,
+                    latest.dateDisplay,
+                    latest.fiiNetCrores,
+                    latest.diiNetCrores
+                )
+            }
+            FiiDiiFlowPeriod(
+                timeframe = FlowTimeframe.DAILY,
+                periodLabel = latest.dateDisplay,
+                fiiNetCrores = latest.fiiNetCrores,
+                diiNetCrores = latest.diiNetCrores,
+                summaryNote = buySellNote,
+                hasPublishedNumbers = true
+            )
+        } else {
+            val combinedText = rssHeadlines.joinToString(" | ") { "${it.title} ${it.snippet}" }
             val parsedFii = parseLiveCroreNumber(combinedText, "(?:FIIs?|FPIs?)")
             val parsedDii = parseLiveCroreNumber(combinedText, "DIIs?")
             val hasDaily = parsedFii != null || parsedDii != null
+            FiiDiiFlowPeriod(
+                timeframe = FlowTimeframe.DAILY,
+                periodLabel = "Latest Session",
+                fiiNetCrores = parsedFii ?: 0.0,
+                diiNetCrores = parsedDii ?: 0.0,
+                summaryNote = if (hasDaily) {
+                    "Parsed directly from latest provisional FII/DII cash market reports."
+                } else {
+                    "Exchange provisional ₹ Cr totals update after 6:30 PM IST — tap live sources below to check directly."
+                },
+                hasPublishedNumbers = hasDaily
+            )
+        }
 
-            return FiiDiiRadarSnapshot(
-                periods = listOf(
-                    FiiDiiFlowPeriod(
-                        timeframe = FlowTimeframe.DAILY,
-                        periodLabel = "Last 72h Provisional",
-                        fiiNetCrores = parsedFii ?: 0.0,
-                        diiNetCrores = parsedDii ?: 0.0,
-                        summaryNote = if (hasDaily) {
-                            "Parsed directly from latest 72h provisional FII/DII headlines."
-                        } else {
-                            "Provisional ₹ Cr totals not yet parsed from 72h headlines — tap sources below or configure OpenRouter key."
-                        },
-                        hasPublishedNumbers = hasDaily
+        // 2. Weekly Period (Last 5 Trading Sessions)
+        val fiveDays = rows.take(5)
+        val weeklyPeriod = if (fiveDays.size >= 2) {
+            val fiiSum = fiveDays.sumOf { it.fiiNetCrores }
+            val diiSum = fiveDays.sumOf { it.diiNetCrores }
+            val startLbl = fiveDays.last().dateDisplay.substringBeforeLast(" ")
+            val endLbl = fiveDays.first().dateDisplay
+            val miniTrail = fiveDays.take(3).joinToString(" • ") { r ->
+                String.format(Locale.US, "%s: FII %+,.0f Cr", r.dateDisplay.substringBeforeLast(" "), r.fiiNetCrores)
+            }
+            FiiDiiFlowPeriod(
+                timeframe = FlowTimeframe.WEEKLY,
+                periodLabel = "${fiveDays.size}-Day ($startLbl – $endLbl)",
+                fiiNetCrores = fiiSum,
+                diiNetCrores = diiSum,
+                summaryNote = "Sum of latest ${fiveDays.size} live cash sessions ($miniTrail).",
+                hasPublishedNumbers = true
+            )
+        } else if (latest != null) {
+            FiiDiiFlowPeriod(
+                timeframe = FlowTimeframe.WEEKLY,
+                periodLabel = "Latest Session (${latest.dateDisplay})",
+                fiiNetCrores = latest.fiiNetCrores,
+                diiNetCrores = latest.diiNetCrores,
+                summaryNote = "Multi-day history table temporarily limited — displaying latest verified NSE session (${latest.dateDisplay}).",
+                hasPublishedNumbers = true
+            )
+        } else {
+            FiiDiiFlowPeriod(
+                timeframe = FlowTimeframe.WEEKLY,
+                periodLabel = "5-Day Rolling",
+                fiiNetCrores = 0.0,
+                diiNetCrores = 0.0,
+                summaryNote = "Multi-day exchange cash history temporarily unavailable — tap Refresh or check NSE/Moneycontrol links below.",
+                hasPublishedNumbers = false
+            )
+        }
+
+        // 3. Monthly Period (Month-to-Date)
+        val monthlyPeriod = when {
+            liveData.monthlyOverride != null -> {
+                val m = liveData.monthlyOverride
+                FiiDiiFlowPeriod(
+                    timeframe = FlowTimeframe.MONTHLY,
+                    periodLabel = m.dateDisplay,
+                    fiiNetCrores = m.fiiNetCrores,
+                    diiNetCrores = m.diiNetCrores,
+                    summaryNote = String.format(
+                        Locale.US,
+                        "Live Month-to-Date cash total from %s: FII %+,.0f Cr vs DII %+,.0f Cr.",
+                        m.sourceName,
+                        m.fiiNetCrores,
+                        m.diiNetCrores
                     ),
-                    FiiDiiFlowPeriod(
-                        timeframe = FlowTimeframe.WEEKLY,
-                        periodLabel = "Weekly Cash Flow",
-                        fiiNetCrores = 0.0,
-                        diiNetCrores = 0.0,
-                        summaryNote = "Configure OpenRouter key to aggregate weekly FII vs DII flows from live feeds.",
-                        hasPublishedNumbers = false
+                    hasPublishedNumbers = true
+                )
+            }
+            rows.isNotEmpty() -> {
+                val latestMonthPrefix = rows.first().dateIso.take(7) // e.g. "2026-12"
+                val mtdRows = rows.filter { it.dateIso.startsWith(latestMonthPrefix) }
+                val activeRows = if (mtdRows.isNotEmpty()) mtdRows else rows
+                val fiiMtd = activeRows.sumOf { it.fiiNetCrores }
+                val diiMtd = activeRows.sumOf { it.diiNetCrores }
+                val monthLabel = activeRows.first().dateDisplay.substringAfter(" ").ifBlank { latestMonthPrefix }
+                FiiDiiFlowPeriod(
+                    timeframe = FlowTimeframe.MONTHLY,
+                    periodLabel = "$monthLabel MTD (${activeRows.size}d)",
+                    fiiNetCrores = fiiMtd,
+                    diiNetCrores = diiMtd,
+                    summaryNote = String.format(
+                        Locale.US,
+                        "Aggregated across %d live %s cash sessions: FII %+,.0f Cr vs DII %+,.0f Cr.",
+                        activeRows.size,
+                        monthLabel,
+                        fiiMtd,
+                        diiMtd
                     ),
-                    FiiDiiFlowPeriod(
-                        timeframe = FlowTimeframe.MONTHLY,
-                        periodLabel = "Monthly Cash Flow",
-                        fiiNetCrores = 0.0,
-                        diiNetCrores = 0.0,
-                        summaryNote = "Configure OpenRouter key to aggregate MTD FII vs DII flows from live feeds.",
-                        hasPublishedNumbers = false
+                    hasPublishedNumbers = true
+                )
+            }
+            else -> FiiDiiFlowPeriod(
+                timeframe = FlowTimeframe.MONTHLY,
+                periodLabel = "Month-to-Date",
+                fiiNetCrores = 0.0,
+                diiNetCrores = 0.0,
+                summaryNote = "Month-to-date cash total temporarily unavailable — tap Refresh or open live exchange links below.",
+                hasPublishedNumbers = false
+            )
+        }
+
+        return listOf(dailyPeriod, weeklyPeriod, monthlyPeriod)
+    }
+
+    private fun extractGroundedSectorsFromHeadlines(
+        headlines: List<NewsCitation>
+    ): Pair<List<SectorFlowItem>, List<SectorFlowItem>> {
+        val sectorKeywords = listOf(
+            "Banking & Financials" to listOf("bank", "financial", "nbfc", "bfsi"),
+            "IT Services" to listOf("it stocks", "it sector", "software", "tech", "infosys", "tcs"),
+            "Pharma & Healthcare" to listOf("pharma", "healthcare", "hospital"),
+            "Auto & EV" to listOf("auto", "automobile", "ev"),
+            "Oil, Gas & Energy" to listOf("oil", "gas", "energy", "power"),
+            "Metals & Mining" to listOf("metal", "steel", "mining"),
+            "Capital Goods & Infra" to listOf("capital goods", "infra", "defence", "defense"),
+            "FMCG & Consumer" to listOf("fmcg", "consumer"),
+            "Telecom" to listOf("telecom", "airtel", "jio"),
+            "Realty" to listOf("realty", "real estate")
+        )
+        val inflows = mutableListOf<SectorFlowItem>()
+        val outflows = mutableListOf<SectorFlowItem>()
+
+        for ((sectorName, keywords) in sectorKeywords) {
+            val matched = headlines.firstOrNull { h ->
+                val txt = "${h.title} ${h.snippet}".lowercase()
+                keywords.any { kw -> Regex("\\b${Regex.escape(kw)}").containsMatchIn(txt) }
+            } ?: continue
+
+            val lower = "${matched.title} ${matched.snippet}".lowercase()
+            val isSell = lower.contains("sell") || lower.contains("sold") || lower.contains("outflow") ||
+                lower.contains("dump") || lower.contains("pull") || lower.contains("trim") || lower.contains("exit")
+            val isBuy = lower.contains("buy") || lower.contains("bought") || lower.contains("inflow") ||
+                lower.contains("pour") || lower.contains("add") || lower.contains("bet on") || lower.contains("pick")
+
+            if (isBuy && !isSell && inflows.size < 3) {
+                inflows.add(
+                    SectorFlowItem(
+                        sector = sectorName,
+                        direction = "INFLOW",
+                        estimatedMagnitude = "FII Buying",
+                        driverNote = "${matched.title} (${matched.source} • ${matched.publishedAt})"
                     )
-                ),
-                inflowSectors = emptyList(),
-                outflowSectors = emptyList(),
-                activeStocks = headlines.take(5).map { h ->
+                )
+            } else if (isSell && outflows.size < 3) {
+                outflows.add(
+                    SectorFlowItem(
+                        sector = sectorName,
+                        direction = "OUTFLOW",
+                        estimatedMagnitude = "FII Selling",
+                        driverNote = "${matched.title} (${matched.source} • ${matched.publishedAt})"
+                    )
+                )
+            }
+        }
+        return inflows to outflows
+    }
+
+    private suspend fun synthesizeFiiDiiRadar(
+        liveData: FiiDiiLiveData,
+        rssHeadlines: List<NewsCitation>,
+        allCitations: List<NewsCitation>,
+        model: FreeLlmModel
+    ): FiiDiiRadarSnapshot {
+        val verifiedPeriods = buildDeterministicFlowPeriods(liveData, rssHeadlines)
+        val (rssInflows, rssOutflows) = extractGroundedSectorsFromHeadlines(rssHeadlines)
+
+        fun directFallbackSnapshot(): FiiDiiRadarSnapshot {
+            return FiiDiiRadarSnapshot(
+                periods = verifiedPeriods,
+                inflowSectors = rssInflows,
+                outflowSectors = rssOutflows,
+                activeStocks = rssHeadlines.take(5).map { h ->
+                    val tag = when {
+                        h.title.contains("block deal", true) -> "Block Deal"
+                        h.title.contains("bulk deal", true) -> "Bulk Deal"
+                        h.title.contains("buy", true) || h.title.contains("inflow", true) -> "FII Buying"
+                        h.title.contains("sell", true) || h.title.contains("outflow", true) -> "FII Selling"
+                        else -> "FII/FPI Flow"
+                    }
                     FiiActiveStockItem(
-                        companyName = h.title.take(65),
-                        ticker = "NSE",
-                        activityType = "72h FII/FPI Report",
-                        detailNote = h.snippet.ifBlank { "${h.publishedAt} — tap to open live report." },
+                        companyName = h.title.take(68),
+                        ticker = "NSE/BSE",
+                        activityType = tag,
+                        detailNote = h.snippet.ifBlank { "${h.publishedAt} — tap to open full institutional report." },
                         citationUrl = h.url,
                         source = "${h.source} • ${h.publishedAt}"
                     )
                 },
-                headlines = headlines,
-                aiGrounded = false
+                headlines = allCitations,
+                aiGrounded = liveData.dailyRows.isNotEmpty(),
+                updatedAtMs = System.currentTimeMillis()
             )
         }
 
-        if (!openRouterClient.hasValidApiKey() || headlines.isEmpty()) {
-            return dynamicRssOnlyFallback()
+        if (!openRouterClient.hasValidApiKey() || (rssHeadlines.isEmpty() && liveData.dailyRows.isEmpty())) {
+            return directFallbackSnapshot()
         }
 
         val todayDisplay = LiveDataFetcher.todayIstDisplay()
-        val newsBlock = headlines.mapIndexed { idx, h ->
+        val exchangeBlock = if (liveData.dailyRows.isEmpty()) {
+            "Direct exchange cash rows unavailable; rely on headlines below."
+        } else {
+            liveData.dailyRows.take(7).joinToString("\n") { r ->
+                String.format(
+                    Locale.US,
+                    "- %s (%s): FII Net %+,.2f Cr (Buy %,.0f / Sell %,.0f) | DII Net %+,.2f Cr (Buy %,.0f / Sell %,.0f)",
+                    r.dateDisplay, r.sourceName, r.fiiNetCrores, r.fiiBuyCrores, r.fiiSellCrores,
+                    r.diiNetCrores, r.diiBuyCrores, r.diiSellCrores
+                )
+            }
+        }
+
+        val newsBlock = rssHeadlines.mapIndexed { idx, h ->
             "[${idx + 1}] (${h.publishedAt}) ${h.title} — ${h.source} | ${h.snippet} | URL: ${h.url}"
         }.joinToString("\n")
 
         val prompt = """
             Today is $todayDisplay. You are ProfitEarn's FII / FPI India Flow Desk.
-            Using ONLY the verified 72-hour Google News RSS headlines below, synthesize the FII vs DII Cash Flow Dashboard and Where Foreign Money Is Investing in India.
-            CRITICAL: If a timeframe (daily, weekly, or monthly) does NOT have published ₹ Crore figures in the headlines, set "hasPublishedNumbers": false and fiiNetCrores/diiNetCrores to 0 — NEVER invent fake numbers!
+            Using ONLY the LIVE EXCHANGE CASH DATA and FRESH NEWS HEADLINES below, synthesize the institutional flow commentary, sector rotation (inflows vs outflows), and stocks seeing FII/FPI buying or bulk/block deals.
+            CRITICAL: Never invent ₹ Crore numbers. Ground daily/weekly/monthly numbers strictly in the exchange data or headlines below.
+
+            LIVE EXCHANGE FII/DII CASH SESSIONS (₹ Crores):
+            $exchangeBlock
+
+            FRESH FII/FPI HEADLINES:
+            $newsBlock
+
             Return strict JSON with exact keys:
             - daily: { "periodLabel": string, "fiiNetCrores": number, "diiNetCrores": number, "hasPublishedNumbers": boolean, "summaryNote": string }
             - weekly: { "periodLabel": string, "fiiNetCrores": number, "diiNetCrores": number, "hasPublishedNumbers": boolean, "summaryNote": string }
             - monthly: { "periodLabel": string, "fiiNetCrores": number, "diiNetCrores": number, "hasPublishedNumbers": boolean, "summaryNote": string }
             - inflowSectors: array of 0 to 3 objects { "sector": string, "estimatedMagnitude": string, "driverNote": string }
             - outflowSectors: array of 0 to 3 objects { "sector": string, "estimatedMagnitude": string, "driverNote": string }
-            - activeStocks: array of 0 to 4 objects { "companyName": string, "ticker": string, "activityType": string ("Bulk Deal"|"Block Deal"|"FPI Stake Increase"|"FII Buying"), "detailNote": string, "sourceIndex": 1-based int }
-
-            LIVE 72H FII/DII HEADLINES:
-            $newsBlock
+            - activeStocks: array of 0 to 4 objects { "companyName": string, "ticker": string, "activityType": string ("Bulk Deal"|"Block Deal"|"FPI Stake Increase"|"FII Buying"|"FII Selling"), "detailNote": string, "sourceIndex": 1-based int }
         """.trimIndent()
 
         val resp = openRouterClient.complete(
@@ -1684,29 +1912,46 @@ class FinancialIntelligenceRepository(
         )
 
         val json = resp.getOrNull()?.content?.let { openRouterClient.extractJsonObject(it) }
-            ?: return dynamicRssOnlyFallback()
+            ?: return directFallbackSnapshot()
 
-        fun parsePeriod(tf: FlowTimeframe, key: String, defaultLabel: String): FiiDiiFlowPeriod {
+        fun mergePeriod(verified: FiiDiiFlowPeriod, key: String): FiiDiiFlowPeriod {
             val o = json.optJSONObject(key)
+            // Always preserve exact direct exchange numbers when we have them; enrich summaryNote if helpful
+            if (verified.hasPublishedNumbers) {
+                val aiNote = o?.optString("summaryNote", "").orEmpty().trim()
+                return verified.copy(
+                    summaryNote = if (aiNote.length > 20 && !verified.summaryNote.contains("Buy")) {
+                        "$aiNote (${verified.summaryNote})"
+                    } else {
+                        verified.summaryNote
+                    }
+                )
+            }
             val fii = o?.optDouble("fiiNetCrores", 0.0)?.let { if (it.isNaN()) 0.0 else it } ?: 0.0
             val dii = o?.optDouble("diiNetCrores", 0.0)?.let { if (it.isNaN()) 0.0 else it } ?: 0.0
-            val hasNums = o?.optBoolean("hasPublishedNumbers", fii != 0.0 || dii != 0.0) ?: false
-            return FiiDiiFlowPeriod(
-                timeframe = tf,
-                periodLabel = o?.optString("periodLabel", defaultLabel) ?: defaultLabel,
-                fiiNetCrores = fii,
-                diiNetCrores = dii,
-                summaryNote = o?.optString("summaryNote", "Grounded in live 72h NSE/NSDL FII-DII headlines.") ?: "",
-                hasPublishedNumbers = hasNums && (fii != 0.0 || dii != 0.0)
-            )
+            val hasNums = (o?.optBoolean("hasPublishedNumbers", false) == true) && (fii != 0.0 || dii != 0.0)
+            return if (hasNums) {
+                FiiDiiFlowPeriod(
+                    timeframe = verified.timeframe,
+                    periodLabel = o?.optString("periodLabel", verified.periodLabel).orEmpty().ifBlank { verified.periodLabel },
+                    fiiNetCrores = fii,
+                    diiNetCrores = dii,
+                    summaryNote = o?.optString("summaryNote", verified.summaryNote).orEmpty().ifBlank { verified.summaryNote },
+                    hasPublishedNumbers = true
+                )
+            } else {
+                verified
+            }
         }
 
         fun parseSectors(key: String, dir: String): List<SectorFlowItem> {
             val arr = json.optJSONArray(key) ?: return emptyList()
             return (0 until arr.length()).mapNotNull { i ->
                 val o = arr.optJSONObject(i) ?: return@mapNotNull null
+                val name = o.optString("sector", "").trim()
+                if (name.isBlank()) return@mapNotNull null
                 SectorFlowItem(
-                    sector = o.optString("sector", "Sector"),
+                    sector = name,
                     direction = dir,
                     estimatedMagnitude = o.optString("estimatedMagnitude", dir),
                     driverNote = o.optString("driverNote", "")
@@ -1719,8 +1964,8 @@ class FinancialIntelligenceRepository(
         if (stocksArr != null) {
             for (i in 0 until stocksArr.length()) {
                 val o = stocksArr.optJSONObject(i) ?: continue
-                val srcIdx = (o.optInt("sourceIndex", 1) - 1).coerceIn(0, (headlines.size - 1).coerceAtLeast(0))
-                val cite = headlines.getOrNull(srcIdx)
+                val srcIdx = (o.optInt("sourceIndex", 1) - 1).coerceIn(0, (rssHeadlines.size - 1).coerceAtLeast(0))
+                val cite = rssHeadlines.getOrNull(srcIdx)
                 stocks.add(
                     FiiActiveStockItem(
                         companyName = o.optString("companyName", "Indian Equity"),
@@ -1734,16 +1979,20 @@ class FinancialIntelligenceRepository(
             }
         }
 
+        val finalInflows = parseSectors("inflowSectors", "INFLOW").ifEmpty { rssInflows }
+        val finalOutflows = parseSectors("outflowSectors", "OUTFLOW").ifEmpty { rssOutflows }
+        val finalStocks = stocks.ifEmpty { directFallbackSnapshot().activeStocks }
+
         return FiiDiiRadarSnapshot(
             periods = listOf(
-                parsePeriod(FlowTimeframe.DAILY, "daily", "Latest Session"),
-                parsePeriod(FlowTimeframe.WEEKLY, "weekly", "5-Day Rolling"),
-                parsePeriod(FlowTimeframe.MONTHLY, "monthly", "Month-to-Date")
+                mergePeriod(verifiedPeriods[0], "daily"),
+                mergePeriod(verifiedPeriods[1], "weekly"),
+                mergePeriod(verifiedPeriods[2], "monthly")
             ),
-            inflowSectors = parseSectors("inflowSectors", "INFLOW"),
-            outflowSectors = parseSectors("outflowSectors", "OUTFLOW"),
-            activeStocks = stocks,
-            headlines = headlines,
+            inflowSectors = finalInflows,
+            outflowSectors = finalOutflows,
+            activeStocks = finalStocks,
+            headlines = allCitations,
             aiGrounded = true,
             updatedAtMs = System.currentTimeMillis()
         )

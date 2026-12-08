@@ -72,7 +72,7 @@ fun FiiRadarScreen(
         item {
             ModuleHeaderRow(
                 title = "International Investors (FII/FPI)",
-                subtitle = "Cash Flow Dashboard & Foreign Money Radar in India",
+                subtitle = "Live NSE & Multi-Session Cash Flow Radar in India",
                 updatedAtMs = updatedAt,
                 isRefreshing = fiiState is UiState.Loading,
                 onRefresh = onRefresh,
@@ -97,7 +97,7 @@ fun FiiRadarScreen(
                             CircularProgressIndicator(color = extended.bullish)
                             Spacer(Modifier.height(12.dp))
                             Text(
-                                text = "Fetching live FII/DII provisional cash flows & FPI sector moves…",
+                                text = "Fetching live NSE FII/DII cash flows, multi-day history & FPI sector moves…",
                                 style = MaterialTheme.typography.bodySmall,
                                 color = MaterialTheme.colorScheme.onSurfaceVariant
                             )
@@ -178,6 +178,21 @@ fun FiiRadarScreen(
 
                             if (activePeriod != null) {
                                 if (activePeriod.hasPublishedNumbers) {
+                                    Row(
+                                        modifier = Modifier.fillMaxWidth(),
+                                        horizontalArrangement = Arrangement.spacedBy(8.dp)
+                                    ) {
+                                        FlowNetPill(
+                                            label = "FII / FPI Net",
+                                            crores = activePeriod.fiiNetCrores,
+                                            modifier = Modifier.weight(1f)
+                                        )
+                                        FlowNetPill(
+                                            label = "DII Net",
+                                            crores = activePeriod.diiNetCrores,
+                                            modifier = Modifier.weight(1f)
+                                        )
+                                    }
                                     DivergingFlowChartCanvas(
                                         fiiCrores = activePeriod.fiiNetCrores,
                                         diiCrores = activePeriod.diiNetCrores,
@@ -192,18 +207,25 @@ fun FiiRadarScreen(
                                     ) {
                                         Column(
                                             modifier = Modifier.padding(12.dp),
-                                            verticalArrangement = Arrangement.spacedBy(4.dp)
+                                            verticalArrangement = Arrangement.spacedBy(6.dp)
                                         ) {
                                             Text(
-                                                text = "Awaiting Live Provisional ₹ Cr Data",
+                                                text = "Awaiting Live Exchange ₹ Cr Data",
                                                 style = MaterialTheme.typography.labelLarge,
                                                 color = extended.caution
                                             )
                                             Text(
-                                                text = "ProfitEarn only plots verified FII/DII ₹ Cr figures parsed from live 72-hour feeds and never shows placeholder numbers.",
+                                                text = "Exchange provisional FII/DII cash numbers update after market close (~6:30 PM IST). ProfitEarn never displays fake placeholder figures.",
                                                 style = MaterialTheme.typography.bodySmall,
                                                 color = MaterialTheme.colorScheme.onSurfaceVariant
                                             )
+                                            Button(
+                                                onClick = onRefresh,
+                                                contentPadding = PaddingValues(horizontal = 12.dp, vertical = 6.dp),
+                                                modifier = Modifier.testTag("fii_pending_retry")
+                                            ) {
+                                                Text("Retry Live Fetch", style = MaterialTheme.typography.labelMedium)
+                                            }
                                         }
                                     }
                                 }
@@ -286,6 +308,43 @@ fun FiiRadarScreen(
         }
 
         item { SebiDisclaimerFooter() }
+    }
+}
+
+@Composable
+private fun FlowNetPill(
+    label: String,
+    crores: Double,
+    modifier: Modifier = Modifier
+) {
+    val extended = ProfitEarnThemeExtras.colors
+    val isPositive = crores >= 0.0
+    val accent = if (isPositive) extended.bullish else extended.bearish
+    val bg = if (isPositive) extended.bullishContainer.copy(alpha = 0.45f) else extended.bearishContainer.copy(alpha = 0.45f)
+    val formatted = java.lang.String.format(java.util.Locale.US, "%+,.2f Cr", crores)
+
+    Surface(
+        shape = RoundedCornerShape(10.dp),
+        color = bg,
+        border = BorderStroke(1.dp, accent.copy(alpha = 0.35f)),
+        modifier = modifier
+    ) {
+        Column(modifier = Modifier.padding(horizontal = 10.dp, vertical = 8.dp)) {
+            Text(
+                text = label,
+                style = MaterialTheme.typography.labelSmall,
+                color = MaterialTheme.colorScheme.onSurfaceVariant
+            )
+            Spacer(Modifier.height(2.dp))
+            Text(
+                text = "₹$formatted",
+                style = MaterialTheme.typography.titleSmall,
+                fontWeight = FontWeight.Bold,
+                color = accent,
+                maxLines = 1,
+                overflow = TextOverflow.Ellipsis
+            )
+        }
     }
 }
 
