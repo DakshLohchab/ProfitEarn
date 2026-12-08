@@ -1,0 +1,187 @@
+{
+  "entities": {
+    "WatchlistItem": {
+      "title": "WatchlistItem",
+      "description": "A user-bookmarked Indian IPO, falling stock, or index stored privately under the user's account.",
+      "type": "object",
+      "properties": {
+        "userId": {
+          "type": "string",
+          "description": "Owner Firebase Auth UID matching the parent path userId."
+        },
+        "symbolOrId": {
+          "type": "string",
+          "description": "Ticker symbol (e.g. TCS.NS) or normalized IPO identifier."
+        },
+        "name": {
+          "type": "string",
+          "description": "Display name of the IPO or stock."
+        },
+        "itemType": {
+          "type": "string",
+          "enum": ["IPO", "STOCK", "INDEX"],
+          "description": "Category of the watched asset."
+        },
+        "subtitle": {
+          "type": "string",
+          "description": "Sector, price band, or exchange metadata."
+        },
+        "verdictOrChange": {
+          "type": "string",
+          "description": "Latest verdict badge or % price change string."
+        },
+        "createdAt": {
+          "type": "string",
+          "format": "date-time",
+          "description": "Server timestamp written via FieldValue.serverTimestamp()."
+        },
+        "updatedAt": {
+          "type": "string",
+          "format": "date-time",
+          "description": "Server timestamp written via FieldValue.serverTimestamp()."
+        }
+      },
+      "required": ["userId", "symbolOrId", "name", "itemType", "subtitle", "verdictOrChange", "createdAt", "updatedAt"]
+    },
+    "SavedIpoVerdict": {
+      "title": "SavedIpoVerdict",
+      "description": "An IPO Deep-Dive Decision Engine analysis and optional lot profit calculation saved by the user.",
+      "type": "object",
+      "properties": {
+        "userId": {
+          "type": "string",
+          "description": "Owner Firebase Auth UID."
+        },
+        "ipoName": {
+          "type": "string",
+          "description": "Name of the analyzed IPO."
+        },
+        "overallVerdict": {
+          "type": "string",
+          "description": "Overall verdict label (STRONG APPLY, APPLY FOR LISTING GAINS ONLY, NEUTRAL / HIGH RISK, AVOID)."
+        },
+        "score": {
+          "type": "integer",
+          "description": "ProfitEarn 0-100 composite score."
+        },
+        "listingGainVerdict": {
+          "type": "string",
+          "description": "Yes, No, or Moderate listing gain call."
+        },
+        "listingGainRange": {
+          "type": "string",
+          "description": "Projected listing price and expected % gain/loss range."
+        },
+        "longTermVerdict": {
+          "type": "string",
+          "description": "Yes, No, or Wait for Dip long-term call."
+        },
+        "summary": {
+          "type": "string",
+          "description": "Plain-English grounded investment thesis."
+        },
+        "lotsPlanned": {
+          "type": "integer",
+          "description": "Number of IPO lots planned by the user."
+        },
+        "estimatedProfitText": {
+          "type": "string",
+          "description": "Estimated rupee listing profit note."
+        },
+        "createdAt": {
+          "type": "string",
+          "format": "date-time",
+          "description": "Server timestamp written via FieldValue.serverTimestamp()."
+        },
+        "updatedAt": {
+          "type": "string",
+          "format": "date-time",
+          "description": "Server timestamp written via FieldValue.serverTimestamp()."
+        }
+      },
+      "required": ["userId", "ipoName", "overallVerdict", "score", "listingGainVerdict", "listingGainRange", "longTermVerdict", "summary", "lotsPlanned", "estimatedProfitText", "createdAt", "updatedAt"]
+    },
+    "CopilotThread": {
+      "title": "CopilotThread",
+      "description": "A ProfitEarn Copilot conversation session scoped to a single user.",
+      "type": "object",
+      "properties": {
+        "userId": {
+          "type": "string",
+          "description": "Owner Firebase Auth UID."
+        },
+        "title": {
+          "type": "string",
+          "description": "Short conversation title."
+        },
+        "contextLabel": {
+          "type": "string",
+          "description": "Active tab, IPO, or stock context label."
+        },
+        "modelUsed": {
+          "type": "string",
+          "description": "OpenRouter :free model ID used."
+        },
+        "createdAt": {
+          "type": "string",
+          "format": "date-time",
+          "description": "Server timestamp written via FieldValue.serverTimestamp()."
+        },
+        "updatedAt": {
+          "type": "string",
+          "format": "date-time",
+          "description": "Server timestamp written via FieldValue.serverTimestamp()."
+        }
+      },
+      "required": ["userId", "title", "contextLabel", "modelUsed", "createdAt", "updatedAt"]
+    },
+    "CopilotMessage": {
+      "title": "CopilotMessage",
+      "description": "An individual user or assistant message inside a ProfitEarn Copilot thread.",
+      "type": "object",
+      "properties": {
+        "userId": {
+          "type": "string",
+          "description": "Owner Firebase Auth UID."
+        },
+        "role": {
+          "type": "string",
+          "enum": ["user", "assistant"],
+          "description": "Message speaker role."
+        },
+        "content": {
+          "type": "string",
+          "description": "Markdown/plain text message body."
+        },
+        "workflowType": {
+          "type": "string",
+          "description": "Workflow identifier such as chat, morning_brief, lot_calculator, compare_ipos, or stock_drop."
+        },
+        "createdAt": {
+          "type": "string",
+          "format": "date-time",
+          "description": "Server timestamp written via FieldValue.serverTimestamp()."
+        }
+      },
+      "required": ["userId", "role", "content", "workflowType", "createdAt"]
+    }
+  },
+  "firestore": {
+    "/users/{userId}/watchlist/{itemId}": {
+      "schema": { "$ref": "#/entities/WatchlistItem" },
+      "description": "User's private bookmarked IPOs, stocks, and indices."
+    },
+    "/users/{userId}/saved_verdicts/{verdictId}": {
+      "schema": { "$ref": "#/entities/SavedIpoVerdict" },
+      "description": "User's saved IPO Deep-Dive verdicts and lot profit calculations."
+    },
+    "/users/{userId}/copilot_threads/{threadId}": {
+      "schema": { "$ref": "#/entities/CopilotThread" },
+      "description": "User's ProfitEarn Copilot conversation threads."
+    },
+    "/users/{userId}/copilot_threads/{threadId}/messages/{messageId}": {
+      "schema": { "$ref": "#/entities/CopilotMessage" },
+      "description": "Messages belonging to a user's ProfitEarn Copilot thread."
+    }
+  }
+}

@@ -1,0 +1,20 @@
+<resources>
+    <string name="app_name">ProfitEarn</string>
+    <string name="tagline_institutional">Institutional IPO Intelligence &amp; Global Market Desk</string>
+    <string name="sign_in_with_google">Sign in with Google</string>
+    <string name="sign_in_subtitle">Sync your IPO watchlist, saved verdicts, lot calculations, and ProfitEarn Copilot threads across devices.</string>
+    <string name="tab_ipo_hub">IPO Hub</string>
+    <string name="tab_global_btc">Global &amp; BTC</string>
+    <string name="tab_falling_stocks">Falling Stocks</string>
+    <string name="tab_fii_radar">FII Radar</string>
+    <string name="copilot_title">ProfitEarn Copilot</string>
+    <string name="copilot_subtitle">Context-Aware $0 Free-Tier AI Research Desk</string>
+    <string name="sebi_disclaimer">Informational Research Only: All ProfitEarn verdicts, GMP estimates, scores, and AI root-cause breakdowns are synthesized from public market feeds and news sources for educational research. ProfitEarn is not a SEBI-registered investment advisor. Consult a qualified financial advisor before investing.</string>
+    <string name="missing_openrouter_key_title">OpenRouter Free-Tier Key Required for AI Synthesis</string>
+    <string name="missing_openrouter_key_desc">Live Yahoo Finance, CoinGecko, and Google News RSS data are active below. To unlock grounded $0 free-tier LLM verdicts and Copilot chat, add OPENROUTER_API_KEY in the AI Studio Secrets panel.</string>
+    <string name="search_placeholder">Search any Indian IPO or stock ticker (e.g. TCS.NS, NVDA)…</string>
+    <string name="last_updated_prefix">Updated</string>
+    <string name="refresh_action">Refresh</string>
+    <string name="watchlist_title">Saved Watchlist &amp; Verdicts</string>
+    <string name="sign_out_action">Sign out</string>
+</resources>

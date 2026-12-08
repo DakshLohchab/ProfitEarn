@@ -1,0 +1,748 @@
+package com.example.ui.viewmodel
+
+import android.util.Log
+import androidx.lifecycle.ViewModel
+import androidx.lifecycle.viewModelScope
+import com.example.data.firebase.UserDataRepository
+import com.example.data.model.CopilotMessage
+import com.example.data.model.CopilotThread
+import com.example.data.model.CopilotWorkflow
+import com.example.data.model.FallingStockReport
+import com.example.data.model.FallingStocksSnapshot
+import com.example.data.model.FiiDiiRadarSnapshot
+import com.example.data.model.FlowTimeframe
+import com.example.data.model.FreeLlmModel
+import com.example.data.model.GlobalMarketSnapshot
+import com.example.data.model.IpoDeepDiveVerdict
+import com.example.data.model.IpoFeedSnapshot
+import com.example.data.model.IpoIssue
+import com.example.data.model.IpoStatus
+import com.example.data.model.MainTab
+import com.example.data.model.SavedIpoVerdict
+import com.example.data.model.TickerQuote
+import com.example.data.model.UiState
+import com.example.data.model.WatchlistItem
+import com.example.data.network.LiveDataFetcher
+import com.example.data.network.OpenRouterChatMessage
+import com.example.data.preferences.ThemePreferences
+import com.example.data.repository.FinancialIntelligenceRepository
+import com.google.firebase.firestore.FirebaseFirestoreException
+import kotlinx.coroutines.CancellationException
+import kotlinx.coroutines.ExperimentalCoroutinesApi
+import kotlinx.coroutines.Job
+import kotlinx.coroutines.flow.MutableStateFlow
+import kotlinx.coroutines.flow.SharingStarted
+import kotlinx.coroutines.flow.StateFlow
+import kotlinx.coroutines.flow.asStateFlow
+import kotlinx.coroutines.flow.catch
+import kotlinx.coroutines.flow.flatMapLatest
+import kotlinx.coroutines.flow.flowOf
+import kotlinx.coroutines.flow.map
+import kotlinx.coroutines.flow.stateIn
+import kotlinx.coroutines.launch
+import java.util.Locale
+
+class ProfitEarnViewModel(
+    private val userDataRepository: UserDataRepository,
+    private val marketRepository: FinancialIntelligenceRepository,
+    private val themePreferences: ThemePreferences,
+    val currentUserId: String
+) : ViewModel() {
+
+    companion object {
+        private const val TAG = "ProfitEarnVM"
+        private const val STOP_TIMEOUT_MS = 5000L
+    }
+
+    val isOpenRouterConfigured: Boolean
+        get() = marketRepository.isOpenRouterConfigured()
+
+    val isDarkTheme: StateFlow<Boolean> = themePreferences.isDarkThemeFlow
+        .stateIn(viewModelScope, SharingStarted.WhileSubscribed(STOP_TIMEOUT_MS), true)
+
+    val selectedModel: StateFlow<FreeLlmModel> = themePreferences.selectedModelFlow
+        .stateIn(viewModelScope, SharingStarted.WhileSubscribed(STOP_TIMEOUT_MS), FreeLlmModel.OPENROUTER_FREE)
+
+    private val _activeTab = MutableStateFlow(MainTab.IPO_HUB)
+    val activeTab: StateFlow<MainTab> = _activeTab.asStateFlow()
+
+    private val _selectedIpoStatus = MutableStateFlow(IpoStatus.OPEN)
+    val selectedIpoStatus: StateFlow<IpoStatus> = _selectedIpoStatus.asStateFlow()
+
+    private val _selectedFlowTimeframe = MutableStateFlow(FlowTimeframe.DAILY)
+    val selectedFlowTimeframe: StateFlow<FlowTimeframe> = _selectedFlowTimeframe.asStateFlow()
+
+    // Live market states
+    private val _tickerQuotes = MutableStateFlow<List<TickerQuote>>(emptyList())
+    val tickerQuotes: StateFlow<List<TickerQuote>> = _tickerQuotes.asStateFlow()
+
+    private val _ipoFeedState = MutableStateFlow<UiState<IpoFeedSnapshot>>(UiState.Loading)
+    val ipoFeedState: StateFlow<UiState<IpoFeedSnapshot>> = _ipoFeedState.asStateFlow()
+
+    private val _deepDiveTargetName = MutableStateFlow<String?>(null)
+    val deepDiveTargetName: StateFlow<String?> = _deepDiveTargetName.asStateFlow()
+
+    private val _deepDiveIssueContext = MutableStateFlow<IpoIssue?>(null)
+    val deepDiveIssueContext: StateFlow<IpoIssue?> = _deepDiveIssueContext.asStateFlow()
+
+    private val _deepDiveState = MutableStateFlow<UiState<IpoDeepDiveVerdict>?>(null)
+    val deepDiveState: StateFlow<UiState<IpoDeepDiveVerdict>?> = _deepDiveState.asStateFlow()
+
+    private val _globalState = MutableStateFlow<UiState<GlobalMarketSnapshot>>(UiState.Loading)
+    val globalState: StateFlow<UiState<GlobalMarketSnapshot>> = _globalState.asStateFlow()
+
+    private val _fallingStocksState = MutableStateFlow<UiState<FallingStocksSnapshot>>(UiState.Loading)
+    val fallingStocksState: StateFlow<UiState<FallingStocksSnapshot>> = _fallingStocksState.asStateFlow()
+
+    private val _diagnosedStockState = MutableStateFlow<UiState<FallingStockReport>?>(null)
+    val diagnosedStockState: StateFlow<UiState<FallingStockReport>?> = _diagnosedStockState.asStateFlow()
+
+    private val _fiiRadarState = MutableStateFlow<UiState<FiiDiiRadarSnapshot>>(UiState.Loading)
+    val fiiRadarState: StateFlow<UiState<FiiDiiRadarSnapshot>> = _fiiRadarState.asStateFlow()
+
+    // Firestore-synced user state (Two-Tier Flow Error Handling)
+    val watchlistState: StateFlow<UiState<List<WatchlistItem>>> = userDataRepository
+        .observeWatchlist(currentUserId)
+        .map<List<WatchlistItem>, UiState<List<WatchlistItem>>> { UiState.Success(it) }
+        .catch { error -> emitFirestoreError("watchlist", error) }
+        .stateIn(viewModelScope, SharingStarted.WhileSubscribed(STOP_TIMEOUT_MS), UiState.Loading)
+
+    val savedVerdictsState: StateFlow<UiState<List<SavedIpoVerdict>>> = userDataRepository
+        .observeSavedVerdicts(currentUserId)
+        .map<List<SavedIpoVerdict>, UiState<List<SavedIpoVerdict>>> { UiState.Success(it) }
+        .catch { error -> emitFirestoreError("saved_verdicts", error) }
+        .stateIn(viewModelScope, SharingStarted.WhileSubscribed(STOP_TIMEOUT_MS), UiState.Loading)
+
+    val copilotThreadsState: StateFlow<UiState<List<CopilotThread>>> = userDataRepository
+        .observeCopilotThreads(currentUserId)
+        .map<List<CopilotThread>, UiState<List<CopilotThread>>> { UiState.Success(it) }
+        .catch { error -> emitFirestoreError("copilot_threads", error) }
+        .stateIn(viewModelScope, SharingStarted.WhileSubscribed(STOP_TIMEOUT_MS), UiState.Loading)
+
+    private val _activeThreadId = MutableStateFlow<String?>(null)
+    val activeThreadId: StateFlow<String?> = _activeThreadId.asStateFlow()
+
+    @OptIn(ExperimentalCoroutinesApi::class)
+    val activeThreadMessages: StateFlow<UiState<List<CopilotMessage>>> = _activeThreadId
+        .flatMapLatest { threadId ->
+            if (threadId.isNullOrBlank()) {
+                flowOf(UiState.Success(emptyList()))
+            } else {
+                userDataRepository.observeThreadMessages(currentUserId, threadId)
+                    .map<List<CopilotMessage>, UiState<List<CopilotMessage>>> { UiState.Success(it) }
+                    .catch { error -> emitFirestoreError("copilot_messages", error) }
+            }
+        }
+        .stateIn(viewModelScope, SharingStarted.WhileSubscribed(STOP_TIMEOUT_MS), UiState.Success(emptyList()))
+
+    // Copilot UI state
+    private val _isCopilotOpen = MutableStateFlow(false)
+    val isCopilotOpen: StateFlow<Boolean> = _isCopilotOpen.asStateFlow()
+
+    private val _isCopilotStreaming = MutableStateFlow(false)
+    val isCopilotStreaming: StateFlow<Boolean> = _isCopilotStreaming.asStateFlow()
+
+    private val _streamingAssistantText = MutableStateFlow("")
+    val streamingAssistantText: StateFlow<String> = _streamingAssistantText.asStateFlow()
+
+    private val _copilotError = MutableStateFlow<String?>(null)
+    val copilotError: StateFlow<String?> = _copilotError.asStateFlow()
+
+    private val _copilotResearchStatus = MutableStateFlow<String?>(null)
+    val copilotResearchStatus: StateFlow<String?> = _copilotResearchStatus.asStateFlow()
+
+    private val _snackbarMessage = MutableStateFlow<String?>(null)
+    val snackbarMessage: StateFlow<String?> = _snackbarMessage.asStateFlow()
+
+    private var copilotStreamJob: Job? = null
+
+    init {
+        refreshTickerStrip(forceRefresh = false)
+        loadIpoFeed(forceRefresh = false)
+        loadGlobalAndBitcoin(forceRefresh = false)
+        loadFallingStocks(forceRefresh = false)
+        loadFiiRadar(forceRefresh = false)
+    }
+
+    private suspend fun <T> kotlinx.coroutines.flow.FlowCollector<UiState<T>>.emitFirestoreError(
+        label: String,
+        error: Throwable
+    ) {
+        val fsError = generateSequence(error) { it.cause }
+            .filterIsInstance<FirebaseFirestoreException>()
+            .firstOrNull()
+        if (fsError == null && error is CancellationException) throw error
+        val rootError = fsError ?: error
+        Log.w(TAG, "Error observing $label", rootError)
+        emit(UiState.Error(rootError.message ?: "Failed to sync $label"))
+    }
+
+    fun toggleTheme() {
+        viewModelScope.launch {
+            themePreferences.setDarkTheme(!isDarkTheme.value)
+        }
+    }
+
+    fun selectModel(model: FreeLlmModel) {
+        viewModelScope.launch {
+            themePreferences.setSelectedModel(model)
+            showSnackbar("Switched to ${model.shortLabel} ($0 Free)")
+        }
+    }
+
+    fun selectTab(tab: MainTab) {
+        _activeTab.value = tab
+    }
+
+    fun selectIpoStatus(status: IpoStatus) {
+        _selectedIpoStatus.value = status
+    }
+
+    fun selectFlowTimeframe(timeframe: FlowTimeframe) {
+        _selectedFlowTimeframe.value = timeframe
+    }
+
+    fun showSnackbar(msg: String) {
+        _snackbarMessage.value = msg
+    }
+
+    fun clearSnackbar() {
+        _snackbarMessage.value = null
+    }
+
+    // --- Live Data Loading ---
+
+    fun refreshTickerStrip(forceRefresh: Boolean = true) {
+        viewModelScope.launch {
+            try {
+                val quotes = marketRepository.getTickerStrip(forceRefresh)
+                if (quotes.isNotEmpty()) _tickerQuotes.value = quotes
+            } catch (e: CancellationException) {
+                throw e
+            } catch (e: Exception) {
+                Log.w(TAG, "Ticker refresh failed: ${e.message}")
+            }
+        }
+    }
+
+    fun loadIpoFeed(forceRefresh: Boolean = false) {
+        viewModelScope.launch {
+            _ipoFeedState.value = UiState.Loading
+            try {
+                val snapshot = marketRepository.getIpoFeed(selectedModel.value, forceRefresh)
+                _ipoFeedState.value = UiState.Success(snapshot)
+            } catch (e: CancellationException) {
+                throw e
+            } catch (e: Exception) {
+                _ipoFeedState.value = UiState.Error(e.message ?: "Unable to fetch live IPO feed")
+            }
+        }
+    }
+
+    fun openIpoDeepDive(ipoName: String, issue: IpoIssue? = null, forceRefresh: Boolean = false) {
+        val cleaned = ipoName.trim()
+        if (cleaned.isBlank()) return
+        _deepDiveTargetName.value = cleaned
+        _deepDiveIssueContext.value = issue
+        _deepDiveState.value = UiState.Loading
+        viewModelScope.launch {
+            try {
+                val verdict = marketRepository.analyzeIpoDeepDive(
+                    ipoName = cleaned,
+                    existingIssue = issue,
+                    model = selectedModel.value,
+                    forceRefresh = forceRefresh
+                )
+                _deepDiveState.value = UiState.Success(verdict)
+            } catch (e: CancellationException) {
+                throw e
+            } catch (e: Exception) {
+                _deepDiveState.value = UiState.Error(e.message ?: "IPO Deep-Dive analysis failed")
+            }
+        }
+    }
+
+    fun closeIpoDeepDive() {
+        _deepDiveTargetName.value = null
+        _deepDiveIssueContext.value = null
+        _deepDiveState.value = null
+    }
+
+    fun loadGlobalAndBitcoin(forceRefresh: Boolean = false) {
+        viewModelScope.launch {
+            _globalState.value = UiState.Loading
+            try {
+                val snapshot = marketRepository.getGlobalAndBitcoinWatch(selectedModel.value, forceRefresh)
+                _globalState.value = UiState.Success(snapshot)
+            } catch (e: CancellationException) {
+                throw e
+            } catch (e: Exception) {
+                _globalState.value = UiState.Error(e.message ?: "Unable to fetch Global & Bitcoin markets")
+            }
+        }
+    }
+
+    fun loadFallingStocks(forceRefresh: Boolean = false) {
+        viewModelScope.launch {
+            _fallingStocksState.value = UiState.Loading
+            try {
+                val snapshot = marketRepository.getFallingStocksWatchlist(selectedModel.value, forceRefresh)
+                _fallingStocksState.value = UiState.Success(snapshot)
+            } catch (e: CancellationException) {
+                throw e
+            } catch (e: Exception) {
+                _fallingStocksState.value = UiState.Error(e.message ?: "Unable to scan falling stocks")
+            }
+        }
+    }
+
+    fun diagnoseFallingStock(query: String) {
+        val cleaned = query.trim()
+        if (cleaned.isBlank()) return
+        _activeTab.value = MainTab.FALLING_STOCKS
+        _diagnosedStockState.value = UiState.Loading
+        viewModelScope.launch {
+            try {
+                val report = marketRepository.diagnoseSingleStockDrop(cleaned, selectedModel.value)
+                _diagnosedStockState.value = UiState.Success(report)
+            } catch (e: CancellationException) {
+                throw e
+            } catch (e: Exception) {
+                _diagnosedStockState.value = UiState.Error(e.message ?: "Could not diagnose $cleaned")
+            }
+        }
+    }
+
+    fun clearDiagnosedStock() {
+        _diagnosedStockState.value = null
+    }
+
+    fun loadFiiRadar(forceRefresh: Boolean = false) {
+        viewModelScope.launch {
+            _fiiRadarState.value = UiState.Loading
+            try {
+                val snapshot = marketRepository.getFiiDiiRadar(selectedModel.value, forceRefresh)
+                _fiiRadarState.value = UiState.Success(snapshot)
+            } catch (e: CancellationException) {
+                throw e
+            } catch (e: Exception) {
+                _fiiRadarState.value = UiState.Error(e.message ?: "Unable to fetch FII/DII data")
+            }
+        }
+    }
+
+    fun handleGlobalSearch(query: String) {
+        val cleaned = query.trim()
+        if (cleaned.isBlank()) return
+        val lower = cleaned.lowercase()
+        val looksLikeStockTicker = cleaned.endsWith(".NS", true) ||
+            cleaned.endsWith(".BO", true) ||
+            (cleaned.length <= 5 && cleaned.all { it.isLetter() } && !lower.contains("ipo"))
+        if (lower.contains("ipo") || (!looksLikeStockTicker && _activeTab.value == MainTab.IPO_HUB)) {
+            openIpoDeepDive(cleaned)
+        } else {
+            diagnoseFallingStock(cleaned)
+        }
+    }
+
+    // --- Cloud Sync Actions (Watchlist & Saved Verdicts) ---
+
+    fun toggleWatchlist(
+        symbolOrId: String,
+        name: String,
+        itemType: String,
+        subtitle: String,
+        verdictOrChange: String
+    ) {
+        viewModelScope.launch {
+            val currentList = (watchlistState.value as? UiState.Success)?.data.orEmpty()
+            val existing = currentList.firstOrNull {
+                it.symbolOrId.equals(symbolOrId, ignoreCase = true) ||
+                    it.name.equals(name, ignoreCase = true)
+            }
+            if (existing != null && existing.id.isNotBlank()) {
+                userDataRepository.removeWatchlistItem(existing.id)
+                    .onSuccess { showSnackbar("Removed $name from Watchlist") }
+                    .onFailure { showSnackbar("Could not update Watchlist: ${it.localizedMessage}") }
+            } else {
+                userDataRepository.upsertWatchlistItem(symbolOrId, name, itemType, subtitle, verdictOrChange)
+                    .onSuccess { showSnackbar("Saved $name to Cloud Watchlist") }
+                    .onFailure { showSnackbar("Could not save to Watchlist: ${it.localizedMessage}") }
+            }
+        }
+    }
+
+    fun removeWatchlistById(docId: String) {
+        viewModelScope.launch {
+            userDataRepository.removeWatchlistItem(docId)
+                .onFailure { showSnackbar("Delete failed: ${it.localizedMessage}") }
+        }
+    }
+
+    fun saveDeepDiveVerdict(verdict: IpoDeepDiveVerdict, lotsPlanned: Int = 1, estimatedProfit: String = "") {
+        viewModelScope.launch {
+            val range = "${verdict.projectedListingPriceRange} (${verdict.expectedGainPercentRange})"
+            userDataRepository.saveIpoVerdict(
+                ipoName = verdict.ipoName,
+                overallVerdict = verdict.overallVerdict,
+                score = verdict.profitEarnScore,
+                listingGainVerdict = verdict.goodForListingGain,
+                listingGainRange = range,
+                longTermVerdict = verdict.goodForLongTerm,
+                summary = verdict.plainEnglishReasoning,
+                lotsPlanned = lotsPlanned,
+                estimatedProfitText = estimatedProfit.ifBlank { verdict.expectedGainPercentRange }
+            ).onSuccess {
+                showSnackbar("Saved ${verdict.ipoName} verdict to Cloud")
+            }.onFailure {
+                showSnackbar("Save failed: ${it.localizedMessage}")
+            }
+        }
+    }
+
+    fun deleteSavedVerdict(verdictId: String) {
+        viewModelScope.launch {
+            userDataRepository.deleteSavedVerdict(verdictId)
+                .onFailure { showSnackbar("Delete failed: ${it.localizedMessage}") }
+        }
+    }
+
+    // --- ProfitEarn Copilot Agent ---
+
+    fun openCopilot() {
+        _isCopilotOpen.value = true
+    }
+
+    fun closeCopilot() {
+        _isCopilotOpen.value = false
+    }
+
+    fun selectCopilotThread(threadId: String?) {
+        _activeThreadId.value = threadId
+        _copilotError.value = null
+    }
+
+    fun startNewCopilotThread() {
+        copilotStreamJob?.cancel()
+        _isCopilotStreaming.value = false
+        _copilotResearchStatus.value = null
+        _streamingAssistantText.value = ""
+        _copilotError.value = null
+        _activeThreadId.value = null
+    }
+
+    fun deleteCopilotThread(threadId: String) {
+        viewModelScope.launch {
+            if (_activeThreadId.value == threadId) _activeThreadId.value = null
+            userDataRepository.deleteCopilotThread(threadId)
+        }
+    }
+
+    fun currentContextLabel(): String {
+        val deepIpo = _deepDiveTargetName.value
+        if (!deepIpo.isNullOrBlank()) return "IPO: $deepIpo"
+        val diagStock = (_diagnosedStockState.value as? UiState.Success)?.data
+        if (diagStock != null && _activeTab.value == MainTab.FALLING_STOCKS) {
+            return "Stock: ${diagStock.companyName}"
+        }
+        return "Tab: ${_activeTab.value.label}"
+    }
+
+    private fun buildLiveContextSummary(): String {
+        val sb = StringBuilder()
+        sb.appendLine("Today's Live Date (IST): ${LiveDataFetcher.todayIstDisplay()} (${LiveDataFetcher.todayIstIso()})")
+        sb.appendLine("Active Screen Context: ${currentContextLabel()}")
+
+        if (_tickerQuotes.value.isNotEmpty()) {
+            sb.appendLine(
+                "Live Ticker Strip: " + _tickerQuotes.value.joinToString(" | ") {
+                    String.format(Locale.US, "%s %.2f (%+.2f%%)", it.displayName, it.price, it.changePercent)
+                }
+            )
+        }
+
+        (_ipoFeedState.value as? UiState.Success)?.data?.let { ipoSnap ->
+            val openList = ipoSnap.issues.filter { it.status == IpoStatus.OPEN }
+            val upcomingList = ipoSnap.issues.filter { it.status == IpoStatus.UPCOMING }
+            val drhpList = ipoSnap.issues.filter { it.status == IpoStatus.DRHP_PIPELINE }
+            val listedList = ipoSnap.issues.filter { it.status == IpoStatus.LISTED }
+
+            if (openList.isEmpty()) {
+                sb.appendLine("Open IPOs Today (${ipoSnap.todayIstDisplay}): None genuinely open for bidding today.")
+            } else {
+                sb.appendLine(
+                    "Open IPOs Today (${ipoSnap.todayIstDisplay}): " + openList.joinToString("; ") {
+                        "${it.companyName} [${it.openDate}–${it.closeDate}, Band ${it.priceBandInr}, GMP ${it.gmpRupeesText}, TotalSub ${it.totalSub}, Verdict ${it.quickVerdict}]"
+                    }
+                )
+            }
+            if (upcomingList.isNotEmpty()) {
+                sb.appendLine(
+                    "Confirmed Upcoming IPOs: " + upcomingList.take(4).joinToString("; ") {
+                        "${it.companyName} [Opens ${it.openDate}, Band ${it.priceBandInr}, GMP ${it.gmpRupeesText}]"
+                    }
+                )
+            }
+            if (drhpList.isNotEmpty()) {
+                sb.appendLine("DRHP Pipeline (Dates TBA): " + drhpList.take(4).joinToString(", ") { it.companyName })
+            }
+            if (listedList.isNotEmpty()) {
+                sb.appendLine(
+                    "Recently Listed IPOs (<=21d): " + listedList.take(4).joinToString("; ") {
+                        "${it.companyName} [Band ${it.priceBandInr}, GMP/Debut ${it.gmpRupeesText}]"
+                    }
+                )
+            }
+        }
+
+        (_deepDiveState.value as? UiState.Success)?.data?.let { d ->
+            sb.appendLine("Focused IPO Deep-Dive: ${d.ipoName} [${d.liveStatusLabel}, ${d.issueDatesSummary}] -> Verdict=${d.overallVerdict} (${d.profitEarnScore}/100), Listing=${d.goodForListingGain} (${d.projectedListingPriceRange}, ${d.expectedGainPercentRange}), LongTerm=${d.goodForLongTerm}. Reasoning: ${d.plainEnglishReasoning}")
+        }
+
+        (_globalState.value as? UiState.Success)?.data?.let { g ->
+            sb.appendLine(
+                String.format(
+                    Locale.US,
+                    "Live Bitcoin: $%.0f / ₹%.0f (%+.2f%% 24h, Sentiment: %s)",
+                    g.bitcoin.priceUsd, g.bitcoin.priceInr, g.bitcoin.change24hPercent, g.bitcoin.sentimentLabel
+                )
+            )
+        }
+
+        (_fallingStocksState.value as? UiState.Success)?.data?.let { f ->
+            val topDrops = f.reports.take(4).joinToString("; ") {
+                String.format(Locale.US, "%s (%s) %+.2f%% [%s]", it.companyName, it.ticker, it.changePercent, it.catalystBadge)
+            }
+            sb.appendLine("Top Falling Stocks: $topDrops")
+        }
+
+        (_fiiRadarState.value as? UiState.Success)?.data?.let { fii ->
+            fii.periods.firstOrNull()?.let { p ->
+                if (p.hasPublishedNumbers) {
+                    sb.appendLine(
+                        String.format(
+                            Locale.US,
+                            "Latest FII/DII (%s): FII %+.0f Cr, DII %+.0f Cr. %s",
+                            p.periodLabel, p.fiiNetCrores, p.diiNetCrores, p.summaryNote
+                        )
+                    )
+                } else {
+                    sb.appendLine("Latest FII/DII (${p.periodLabel}): Provisional ₹ Cr figures pending; ${p.summaryNote}")
+                }
+            }
+        }
+
+        return sb.toString()
+    }
+
+    fun sendCopilotMessage(
+        userPrompt: String,
+        workflowType: String = "chat",
+        extraLiveContext: String = ""
+    ) {
+        val cleaned = userPrompt.trim()
+        if (cleaned.isBlank() || _isCopilotStreaming.value) return
+
+        copilotStreamJob?.cancel()
+        copilotStreamJob = viewModelScope.launch {
+            _copilotError.value = null
+            _isCopilotStreaming.value = true
+            _streamingAssistantText.value = ""
+
+            val model = selectedModel.value
+            val ctxLabel = currentContextLabel()
+
+            // Ensure a Firestore thread exists
+            var threadId = _activeThreadId.value
+            if (threadId.isNullOrBlank()) {
+                val created = userDataRepository.createCopilotThread(
+                    title = cleaned.take(64),
+                    contextLabel = ctxLabel,
+                    modelUsed = model.modelId
+                )
+                threadId = created.getOrNull()
+                if (threadId != null) {
+                    _activeThreadId.value = threadId
+                }
+            }
+
+            // Persist user message
+            if (threadId != null) {
+                userDataRepository.appendCopilotMessage(
+                    threadId = threadId,
+                    role = "user",
+                    content = cleaned,
+                    workflowType = workflowType,
+                    modelUsed = model.modelId
+                )
+            }
+
+            // Build history for multi-turn context
+            val priorMsgs = (activeThreadMessages.value as? UiState.Success)?.data.orEmpty()
+                .takeLast(8)
+                .map { OpenRouterChatMessage(role = it.role, content = it.content) }
+                .toMutableList()
+            if (priorMsgs.lastOrNull()?.content != cleaned) {
+                priorMsgs.add(OpenRouterChatMessage(role = "user", content = cleaned))
+            }
+
+            val fullContext = buildLiveContextSummary() +
+                (if (extraLiveContext.isNotBlank()) "\n\nWORKFLOW LIVE DATA:\n$extraLiveContext" else "")
+
+            val buffer = StringBuilder()
+            try {
+                marketRepository.streamCopilotResponse(
+                    history = priorMsgs,
+                    systemContext = fullContext,
+                    model = model
+                ).collect { delta ->
+                    buffer.append(delta)
+                    _streamingAssistantText.value = buffer.toString()
+                }
+
+                val finalReply = buffer.toString().trim()
+                if (finalReply.isNotBlank() && threadId != null) {
+                    userDataRepository.appendCopilotMessage(
+                        threadId = threadId,
+                        role = "assistant",
+                        content = finalReply,
+                        workflowType = workflowType,
+                        modelUsed = model.modelId
+                    )
+                }
+            } catch (e: CancellationException) {
+                throw e
+            } catch (e: Exception) {
+                _copilotError.value = e.message ?: "Unable to stream response from OpenRouter free tier."
+            } finally {
+                _isCopilotStreaming.value = false
+                _streamingAssistantText.value = ""
+            }
+        }
+    }
+
+    // --- 4 One-Click Copilot Workflow Automations ---
+
+    fun runMorningBriefWorkflow() {
+        openCopilot()
+        if (_isCopilotStreaming.value || _copilotResearchStatus.value != null) return
+        val todayDisplay = LiveDataFetcher.todayIstDisplay()
+        viewModelScope.launch {
+            _copilotError.value = null
+            _copilotResearchStatus.value = "Researching live quotes, $todayDisplay IPO calendar, 72h global/BTC news & FII flows…"
+            val freshDossier = try {
+                val dossier = marketRepository.buildFreshMorningBriefContext(selectedModel.value)
+                // Immediately propagate fresh cached snapshots into dashboard tabs
+                refreshTickerStrip(forceRefresh = false)
+                loadIpoFeed(forceRefresh = false)
+                loadGlobalAndBitcoin(forceRefresh = false)
+                loadFallingStocks(forceRefresh = false)
+                loadFiiRadar(forceRefresh = false)
+                dossier
+            } catch (e: CancellationException) {
+                throw e
+            } catch (e: Exception) {
+                Log.w(TAG, "Morning brief pre-flight research partial error: ${e.message}")
+                "Live date: $todayDisplay. Partial research failure (${e.message}); use available live context."
+            } finally {
+                _copilotResearchStatus.value = null
+            }
+
+            val prompt = """
+                Generate my 60-Second Morning Market & IPO Brief for today ($todayDisplay).
+                Use ONLY the verified live research dossier attached. Structure cleanly into 5 punchy sections:
+                1. Today's Verified Open IPOs & Confirmed Upcoming Issues (explicitly state if 0 IPOs are open today, plus GMP & Apply/Avoid stance)
+                2. Overnight US, Asia & Europe Cues + Nifty/Sensex/USD-INR Tone
+                3. Live Bitcoin & 72h Global Macro Pulse (cite dates & sources)
+                4. FII / DII Cash Flow Stance in India (only cite published ₹ Cr figures if present)
+                5. Top Falling Stocks & International Triggers to Watch
+            """.trimIndent()
+            sendCopilotMessage(
+                userPrompt = prompt,
+                workflowType = CopilotWorkflow.MORNING_BRIEF.id,
+                extraLiveContext = freshDossier
+            )
+        }
+    }
+
+    fun runLotCalculatorWorkflow(
+        ipoName: String,
+        upperBandInr: Double,
+        lotSize: Int,
+        gmpPercent: Double,
+        retailSubMultiple: Double,
+        lotsRequested: Int
+    ) {
+        openCopilot()
+        val safeLots = lotsRequested.coerceAtLeast(1)
+        val safeLotSize = lotSize.coerceAtLeast(1)
+        val safePrice = upperBandInr.coerceAtLeast(1.0)
+        val totalShares = safeLots * safeLotSize
+        val totalCapital = totalShares * safePrice
+        val estGainPerShare = safePrice * (gmpPercent / 100.0)
+        val estProfit = estGainPerShare * totalShares
+        val estListingPrice = safePrice + estGainPerShare
+        val oddsPct = if (retailSubMultiple > 1.0) (100.0 / retailSubMultiple) else 100.0
+
+        val mathBlock = String.format(
+            Locale.US,
+            """
+            Deterministic ProfitEarn Lot Calculation:
+            - IPO: %s
+            - Upper Band Price: ₹%.2f | Lot Size: %d shares
+            - Lots Planned: %d (%d total shares)
+            - Exact Capital Needed: ₹%,.0f
+            - Current GMP Assumption: %+.1f%% (Est. Listing Price ₹%.2f)
+            - Estimated Listing Profit / Loss: %+,.0f INR
+            - Retail Subscription Multiple: %.1fx -> Approx. Retail Allotment Odds: %.1f%%
+            """.trimIndent(),
+            ipoName, safePrice, safeLotSize, safeLots, totalShares, totalCapital,
+            gmpPercent, estListingPrice, estProfit, retailSubMultiple, oddsPct
+        )
+
+        val userMsg = "Calculate IPO Lot Profit & Allotment Odds for $ipoName ($safeLots lot(s) at ₹${"%.0f".format(safePrice)}, lot size $safeLotSize, GMP ${"%+.1f".format(gmpPercent)}%)."
+        sendCopilotMessage(
+            userPrompt = userMsg,
+            workflowType = CopilotWorkflow.LOT_CALCULATOR.id,
+            extraLiveContext = "$mathBlock\nPresent the exact deterministic numbers above clearly, explain retail vs sHNI/bHNI bidding strategy, and note listing-day risk management."
+        )
+    }
+
+    fun runCompareIposWorkflow(ipoOne: String, ipoTwo: String) {
+        openCopilot()
+        if (_isCopilotStreaming.value || _copilotResearchStatus.value != null) return
+        viewModelScope.launch {
+            _copilotResearchStatus.value = "Fetching live GMP, price bands & DRHP feeds for $ipoOne vs $ipoTwo…"
+            val freshContext = try {
+                marketRepository.buildIpoCompareContext(ipoOne, ipoTwo)
+            } finally {
+                _copilotResearchStatus.value = null
+            }
+            val prompt = "Compare two IPOs side-by-side as of ${LiveDataFetcher.todayIstDisplay()}: \"$ipoOne\" vs \"$ipoTwo\". Build a clean comparison across Live Status & Dates, GMP & Listing Gain Potential, Valuation (P/E vs Peers), Fundamentals & Moat, Key DRHP Risks, and Final Verdict on which one deserves capital first."
+            sendCopilotMessage(
+                userPrompt = prompt,
+                workflowType = CopilotWorkflow.COMPARE_IPOS.id,
+                extraLiveContext = freshContext
+            )
+        }
+    }
+
+    fun runInvestigateStockDropWorkflow(stockQuery: String) {
+        openCopilot()
+        if (_isCopilotStreaming.value || _copilotResearchStatus.value != null) return
+        viewModelScope.launch {
+            _copilotResearchStatus.value = "Fetching live Yahoo Finance quote & 72h headlines for $stockQuery…"
+            val freshContext = try {
+                marketRepository.buildFreshStockDropContext(stockQuery)
+            } finally {
+                _copilotResearchStatus.value = null
+            }
+            val prompt = "Investigate why \"$stockQuery\" is moving/falling as of ${LiveDataFetcher.todayIstDisplay()}. Provide a structured report separating: (1) Live Price & Volume Context, (2) International / Macro Catalysts (tariffs, US/EU demand, foreign brokerage downgrades, commodities, geopolitics), (3) Domestic / Company-Specific Drivers from the last 72h, and (4) Key Watch Levels with source citations."
+            sendCopilotMessage(
+                userPrompt = prompt,
+                workflowType = CopilotWorkflow.INVESTIGATE_DROP.id,
+                extraLiveContext = freshContext
+            )
+        }
+    }
+}

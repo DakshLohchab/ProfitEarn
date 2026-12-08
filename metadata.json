@@ -1,0 +1,6 @@
+{
+  "name": "ProfitEarn",
+  "description": "Financial intelligence and Indian IPO research Android app powered by OpenRouter free LLMs, live market/RSS grounding, and Firebase cloud sync.",
+  "requestFramePermissions": [],
+  "majorCapabilities": ["MAJOR_CAPABILITY_SERVER_SIDE_GEMINI_API"]
+}

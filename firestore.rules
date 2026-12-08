@@ -1,0 +1,146 @@
+rules_version = '2';
+service cloud.firestore {
+  match /databases/{database}/documents {
+
+    // Global default-deny safety net
+    match /{document=**} {
+      allow read, write: if false;
+    }
+
+    // Hardened global primitives
+    function isSignedIn() {
+      return request.auth != null;
+    }
+
+    function isOwner(userId) {
+      return isSignedIn() && request.auth.uid == userId;
+    }
+
+    function isValidId(id) {
+      return id is string && id.size() >= 1 && id.size() <= 128 && id.matches('^[a-zA-Z0-9_\\-]+$');
+    }
+
+    function incoming() {
+      return request.resource.data;
+    }
+
+    function existing() {
+      return resource.data;
+    }
+
+    // Entity validation blueprints (called on both create and update)
+    function isValidWatchlistItem(data, userId) {
+      return data.userId is string && data.userId == userId &&
+             data.symbolOrId is string && data.symbolOrId.size() >= 1 && data.symbolOrId.size() <= 80 &&
+             data.name is string && data.name.size() >= 1 && data.name.size() <= 140 &&
+             data.itemType is string && data.itemType in ['IPO', 'STOCK', 'INDEX'] &&
+             data.subtitle is string && data.subtitle.size() <= 160 &&
+             data.verdictOrChange is string && data.verdictOrChange.size() <= 120 &&
+             data.createdAt is timestamp && data.createdAt <= request.time &&
+             data.updatedAt is timestamp && data.updatedAt <= request.time;
+    }
+
+    function isValidSavedIpoVerdict(data, userId) {
+      return data.userId is string && data.userId == userId &&
+             data.ipoName is string && data.ipoName.size() >= 1 && data.ipoName.size() <= 140 &&
+             data.overallVerdict is string && data.overallVerdict.size() >= 1 && data.overallVerdict.size() <= 60 &&
+             data.score is int && data.score >= 0 && data.score <= 100 &&
+             data.listingGainVerdict is string && data.listingGainVerdict.size() >= 1 && data.listingGainVerdict.size() <= 40 &&
+             data.listingGainRange is string && data.listingGainRange.size() <= 120 &&
+             data.longTermVerdict is string && data.longTermVerdict.size() >= 1 && data.longTermVerdict.size() <= 40 &&
+             data.summary is string && data.summary.size() >= 1 && data.summary.size() <= 2000 &&
+             data.lotsPlanned is int && data.lotsPlanned >= 0 && data.lotsPlanned <= 10000 &&
+             data.estimatedProfitText is string && data.estimatedProfitText.size() <= 200 &&
+             data.createdAt is timestamp && data.createdAt <= request.time &&
+             data.updatedAt is timestamp && data.updatedAt <= request.time;
+    }
+
+    function isValidCopilotThread(data, userId) {
+      return data.userId is string && data.userId == userId &&
+             data.title is string && data.title.size() >= 1 && data.title.size() <= 160 &&
+             data.contextLabel is string && data.contextLabel.size() <= 160 &&
+             data.modelUsed is string && data.modelUsed.size() >= 1 && data.modelUsed.size() <= 120 &&
+             data.createdAt is timestamp && data.createdAt <= request.time &&
+             data.updatedAt is timestamp && data.updatedAt <= request.time;
+    }
+
+    function isValidCopilotMessage(data, userId) {
+      return data.userId is string && data.userId == userId &&
+             data.role is string && data.role in ['user', 'assistant'] &&
+             data.content is string && data.content.size() >= 1 && data.content.size() <= 12000 &&
+             data.workflowType is string && data.workflowType.size() >= 1 && data.workflowType.size() <= 80 &&
+             data.createdAt is timestamp && data.createdAt <= request.time;
+    }
+
+    match /users/{userId} {
+      // Private Watchlist
+      match /watchlist/{itemId} {
+        allow get: if isOwner(userId) && isValidId(itemId);
+        allow list: if isOwner(userId);
+        allow create: if isOwner(userId) &&
+                         isValidId(itemId) &&
+                         incoming().keys().hasAll(['userId', 'symbolOrId', 'name', 'itemType', 'subtitle', 'verdictOrChange', 'createdAt', 'updatedAt']) &&
+                         incoming().keys().hasOnly(['userId', 'symbolOrId', 'name', 'itemType', 'subtitle', 'verdictOrChange', 'createdAt', 'updatedAt']) &&
+                         isValidWatchlistItem(incoming(), userId);
+        allow update: if isOwner(userId) &&
+                         isValidId(itemId) &&
+                         isValidWatchlistItem(incoming(), userId) &&
+                         incoming().userId == existing().userId &&
+                         incoming().createdAt == existing().createdAt &&
+                         incoming().diff(existing()).affectedKeys().hasOnly(['name', 'subtitle', 'verdictOrChange', 'updatedAt']);
+        allow delete: if isOwner(userId) && isValidId(itemId);
+      }
+
+      // Saved IPO Verdicts & Lot Calculations
+      match /saved_verdicts/{verdictId} {
+        allow get: if isOwner(userId) && isValidId(verdictId);
+        allow list: if isOwner(userId);
+        allow create: if isOwner(userId) &&
+                         isValidId(verdictId) &&
+                         incoming().keys().hasAll(['userId', 'ipoName', 'overallVerdict', 'score', 'listingGainVerdict', 'listingGainRange', 'longTermVerdict', 'summary', 'lotsPlanned', 'estimatedProfitText', 'createdAt', 'updatedAt']) &&
+                         incoming().keys().hasOnly(['userId', 'ipoName', 'overallVerdict', 'score', 'listingGainVerdict', 'listingGainRange', 'longTermVerdict', 'summary', 'lotsPlanned', 'estimatedProfitText', 'createdAt', 'updatedAt']) &&
+                         isValidSavedIpoVerdict(incoming(), userId);
+        allow update: if isOwner(userId) &&
+                         isValidId(verdictId) &&
+                         isValidSavedIpoVerdict(incoming(), userId) &&
+                         incoming().userId == existing().userId &&
+                         incoming().createdAt == existing().createdAt &&
+                         incoming().diff(existing()).affectedKeys().hasOnly(['overallVerdict', 'score', 'listingGainVerdict', 'listingGainRange', 'longTermVerdict', 'summary', 'lotsPlanned', 'estimatedProfitText', 'updatedAt']);
+        allow delete: if isOwner(userId) && isValidId(verdictId);
+      }
+
+      // Copilot Threads
+      match /copilot_threads/{threadId} {
+        allow get: if isOwner(userId) && isValidId(threadId);
+        allow list: if isOwner(userId);
+        allow create: if isOwner(userId) &&
+                         isValidId(threadId) &&
+                         incoming().keys().hasAll(['userId', 'title', 'contextLabel', 'modelUsed', 'createdAt', 'updatedAt']) &&
+                         incoming().keys().hasOnly(['userId', 'title', 'contextLabel', 'modelUsed', 'createdAt', 'updatedAt']) &&
+                         isValidCopilotThread(incoming(), userId);
+        allow update: if isOwner(userId) &&
+                         isValidId(threadId) &&
+                         isValidCopilotThread(incoming(), userId) &&
+                         incoming().userId == existing().userId &&
+                         incoming().createdAt == existing().createdAt &&
+                         incoming().diff(existing()).affectedKeys().hasOnly(['title', 'contextLabel', 'modelUsed', 'updatedAt']);
+        allow delete: if isOwner(userId) && isValidId(threadId);
+
+        // Copilot Messages subcollection
+        match /messages/{messageId} {
+          allow get: if isOwner(userId) && isValidId(threadId) && isValidId(messageId);
+          allow list: if isOwner(userId) && isValidId(threadId);
+          allow create: if isOwner(userId) &&
+                           isValidId(threadId) &&
+                           isValidId(messageId) &&
+                           incoming().keys().hasAll(['userId', 'role', 'content', 'workflowType', 'createdAt']) &&
+                           incoming().keys().hasOnly(['userId', 'role', 'content', 'workflowType', 'createdAt']) &&
+                           isValidCopilotMessage(incoming(), userId) &&
+                           exists(/databases/$(database)/documents/users/$(userId)/copilot_threads/$(threadId));
+          allow update: if false;
+          allow delete: if isOwner(userId) && isValidId(threadId) && isValidId(messageId);
+        }
+      }
+    }
+  }
+}
