@@ -1,5 +1,6 @@
 package com.example.ui.viewmodel
 
+import android.content.Context
 import android.util.Log
 import androidx.lifecycle.ViewModel
 import androidx.lifecycle.viewModelScope
@@ -7,6 +8,9 @@ import com.example.data.firebase.UserDataRepository
 import com.example.data.model.CopilotMessage
 import com.example.data.model.CopilotThread
 import com.example.data.model.CopilotWorkflow
+import com.example.data.model.DividendFilter
+import com.example.data.model.DividendSortMode
+import com.example.data.model.DividendTrackerSnapshot
 import com.example.data.model.FallingStockReport
 import com.example.data.model.FallingStocksSnapshot
 import com.example.data.model.FiiDiiRadarSnapshot
@@ -24,6 +28,12 @@ import com.example.data.model.UiState
 import com.example.data.model.WatchlistItem
 import com.example.data.network.LiveDataFetcher
 import com.example.data.network.OpenRouterChatMessage
+import com.example.data.notifications.AlertScheduler
+import com.example.data.notifications.MarketAlertEngine
+import com.example.data.notifications.ProfitEarnNotificationHelper
+import com.example.data.preferences.AlertHistoryItem
+import com.example.data.preferences.AlertPreferences
+import com.example.data.preferences.AlertSettings
 import com.example.data.preferences.ThemePreferences
 import com.example.data.repository.FinancialIntelligenceRepository
 import com.google.firebase.firestore.FirebaseFirestoreException
@@ -46,6 +56,8 @@ class ProfitEarnViewModel(
     private val userDataRepository: UserDataRepository,
     private val marketRepository: FinancialIntelligenceRepository,
     private val themePreferences: ThemePreferences,
+    private val alertPreferences: AlertPreferences,
+    private val appContext: Context,
     val currentUserId: String
 ) : ViewModel() {
 
@@ -100,6 +112,15 @@ class ProfitEarnViewModel(
     private val _fiiRadarState = MutableStateFlow<UiState<FiiDiiRadarSnapshot>>(UiState.Loading)
     val fiiRadarState: StateFlow<UiState<FiiDiiRadarSnapshot>> = _fiiRadarState.asStateFlow()
 
+    private val _dividendState = MutableStateFlow<UiState<DividendTrackerSnapshot>>(UiState.Loading)
+    val dividendState: StateFlow<UiState<DividendTrackerSnapshot>> = _dividendState.asStateFlow()
+
+    private val _selectedDividendFilter = MutableStateFlow(DividendFilter.ALL)
+    val selectedDividendFilter: StateFlow<DividendFilter> = _selectedDividendFilter.asStateFlow()
+
+    private val _selectedDividendSort = MutableStateFlow(DividendSortMode.SOONEST_EX_DATE)
+    val selectedDividendSort: StateFlow<DividendSortMode> = _selectedDividendSort.asStateFlow()
+
     // Firestore-synced user state (Two-Tier Flow Error Handling)
     val watchlistState: StateFlow<UiState<List<WatchlistItem>>> = userDataRepository
         .observeWatchlist(currentUserId)
@@ -151,14 +172,43 @@ class ProfitEarnViewModel(
     private val _copilotResearchStatus = MutableStateFlow<String?>(null)
     val copilotResearchStatus: StateFlow<String?> = _copilotResearchStatus.asStateFlow()
 
+    val alertSettings: StateFlow<AlertSettings> = alertPreferences.settingsFlow
+        .stateIn(viewModelScope, SharingStarted.WhileSubscribed(STOP_TIMEOUT_MS), AlertSettings())
+
+    val alertHistory: StateFlow<List<AlertHistoryItem>> = alertPreferences.historyFlow
+        .stateIn(viewModelScope, SharingStarted.WhileSubscribed(STOP_TIMEOUT_MS), emptyList())
+
+    private val _isScanningAlerts = MutableStateFlow(false)
+    val isScanningAlerts: StateFlow<Boolean> = _isScanningAlerts.asStateFlow()
+
     private val _snackbarMessage = MutableStateFlow<String?>(null)
     val snackbarMessage: StateFlow<String?> = _snackbarMessage.asStateFlow()
 
     private var copilotStreamJob: Job? = null
 
     init {
+        ProfitEarnNotificationHelper.ensureChannelsCreated(appContext)
+        // Keep WorkManager periodic schedule synced with alert preferences
+        viewModelScope.launch {
+            alertPreferences.settingsFlow.collect { settings ->
+                AlertScheduler.syncSchedule(appContext, settings)
+            }
+        }
+        // Mirror Cloud Watchlist IPO names to local DataStore for offline/background WorkManager alerts
+        viewModelScope.launch {
+            watchlistState.collect { state ->
+                if (state is UiState.Success) {
+                    val ipoNames = state.data
+                        .filter { it.itemType.equals("IPO", ignoreCase = true) }
+                        .map { it.name }
+                        .toSet()
+                    alertPreferences.syncWatchedIpoNames(ipoNames)
+                }
+            }
+        }
         refreshTickerStrip(forceRefresh = false)
         loadIpoFeed(forceRefresh = false)
+        loadDividends(forceRefresh = false)
         loadGlobalAndBitcoin(forceRefresh = false)
         loadFallingStocks(forceRefresh = false)
         loadFiiRadar(forceRefresh = false)
@@ -202,6 +252,14 @@ class ProfitEarnViewModel(
         _selectedFlowTimeframe.value = timeframe
     }
 
+    fun selectDividendFilter(filter: DividendFilter) {
+        _selectedDividendFilter.value = filter
+    }
+
+    fun selectDividendSort(sortMode: DividendSortMode) {
+        _selectedDividendSort.value = sortMode
+    }
+
     fun showSnackbar(msg: String) {
         _snackbarMessage.value = msg
     }
@@ -231,6 +289,9 @@ class ProfitEarnViewModel(
             try {
                 val snapshot = marketRepository.getIpoFeed(selectedModel.value, forceRefresh)
                 _ipoFeedState.value = UiState.Success(snapshot)
+                launch {
+                    runCatching { MarketAlertEngine.evaluateLoadedIpoIssues(appContext, snapshot.issues) }
+                }
             } catch (e: CancellationException) {
                 throw e
             } catch (e: Exception) {
@@ -323,10 +384,139 @@ class ProfitEarnViewModel(
             try {
                 val snapshot = marketRepository.getFiiDiiRadar(selectedModel.value, forceRefresh)
                 _fiiRadarState.value = UiState.Success(snapshot)
+                launch {
+                    runCatching { MarketAlertEngine.evaluateLoadedFiiSnapshot(appContext, snapshot) }
+                }
             } catch (e: CancellationException) {
                 throw e
             } catch (e: Exception) {
                 _fiiRadarState.value = UiState.Error(e.message ?: "Unable to fetch FII/DII data")
+            }
+        }
+    }
+
+    fun loadDividends(forceRefresh: Boolean = false) {
+        viewModelScope.launch {
+            _dividendState.value = UiState.Loading
+            try {
+                val snapshot = marketRepository.getDividendTracker(forceRefresh)
+                _dividendState.value = UiState.Success(snapshot)
+            } catch (e: CancellationException) {
+                throw e
+            } catch (e: Exception) {
+                _dividendState.value = UiState.Error(e.message ?: "Unable to fetch upcoming Indian dividends")
+            }
+        }
+    }
+
+    // --- Push Notifications & Watchlist Alert Controls ---
+
+    fun normalizeCompanyKey(name: String): String =
+        marketRepository.liveDataFetcher.normalizeCompanyKey(name)
+
+    fun setIpoOpenAlertsEnabled(enabled: Boolean) {
+        viewModelScope.launch {
+            alertPreferences.setIpoOpenAlertsEnabled(enabled)
+            showSnackbar(if (enabled) "IPO open-date alerts enabled" else "IPO open-date alerts paused")
+        }
+    }
+
+    fun setIpoCloseAlertsEnabled(enabled: Boolean) {
+        viewModelScope.launch {
+            alertPreferences.setIpoCloseAlertsEnabled(enabled)
+            showSnackbar(if (enabled) "IPO closing-day alerts enabled" else "IPO closing-day alerts paused")
+        }
+    }
+
+    fun setWatchlistOnlyIpoAlerts(watchlistOnly: Boolean) {
+        viewModelScope.launch {
+            alertPreferences.setWatchlistOnlyIpoAlerts(watchlistOnly)
+            showSnackbar(
+                if (watchlistOnly) "IPO alerts scoped to Watchlist IPOs only"
+                else "IPO alerts enabled for all live Mainboard & SME IPOs"
+            )
+        }
+    }
+
+    fun setFiiFlowAlertsEnabled(enabled: Boolean) {
+        viewModelScope.launch {
+            alertPreferences.setFiiFlowAlertsEnabled(enabled)
+            showSnackbar(if (enabled) "FII / DII cash flow push alerts enabled" else "FII / DII push alerts paused")
+        }
+    }
+
+    fun setFiiThresholdCrores(thresholdCrores: Int) {
+        viewModelScope.launch {
+            alertPreferences.setFiiThresholdCrores(thresholdCrores)
+            val label = if (thresholdCrores <= 0) "any FII net move" else "FII moves ≥ ₹%,d Cr".format(Locale.US, thresholdCrores)
+            showSnackbar("FII alert threshold set to $label")
+        }
+    }
+
+    fun setAlertSyncIntervalHours(hours: Long) {
+        viewModelScope.launch {
+            alertPreferences.setSyncIntervalHours(hours)
+            showSnackbar("Background market alert scan set to every ${hours}h")
+        }
+    }
+
+    fun toggleIpoAlertMute(ipoName: String) {
+        viewModelScope.launch {
+            val key = normalizeCompanyKey(ipoName)
+            if (key.isBlank()) return@launch
+            val isMuted = alertPreferences.toggleIpoAlertMute(key)
+            showSnackbar(if (isMuted) "Muted alerts for $ipoName" else "Alerts active for $ipoName")
+        }
+    }
+
+    fun scanLiveAlertsNow() {
+        if (_isScanningAlerts.value) return
+        viewModelScope.launch {
+            _isScanningAlerts.value = true
+            try {
+                val summary = MarketAlertEngine.evaluateLiveNetworkAlerts(
+                    context = appContext,
+                    forceIncludeAlreadyNotifiedToday = true
+                )
+                val msg = when {
+                    summary.totalSent > 0 && summary.permissionGranted ->
+                        "Sent ${summary.totalSent} live alert(s) (${summary.ipoAlertsSent} IPO, ${summary.fiiAlertsSent} FII)"
+                    summary.totalSent > 0 && !summary.permissionGranted ->
+                        "Logged ${summary.totalSent} live alert(s) to Inbox — grant notification permission for status bar push"
+                    else ->
+                        "Live scan complete — no matching IPO open/close events today or FII moves above threshold"
+                }
+                showSnackbar(msg)
+            } catch (e: CancellationException) {
+                throw e
+            } catch (e: Exception) {
+                showSnackbar("Alert scan failed: ${e.message}")
+            } finally {
+                _isScanningAlerts.value = false
+            }
+        }
+    }
+
+    fun clearAlertHistory() {
+        viewModelScope.launch {
+            alertPreferences.clearAlertHistory()
+        }
+    }
+
+    fun handleNotificationNavigation(targetTab: String?, targetIpoName: String?) {
+        when (targetTab) {
+            ProfitEarnNotificationHelper.TAB_FII_RADAR -> {
+                _activeTab.value = MainTab.FII_RADAR
+                loadFiiRadar(forceRefresh = false)
+            }
+            ProfitEarnNotificationHelper.TAB_IPO_HUB -> {
+                _activeTab.value = MainTab.IPO_HUB
+                if (!targetIpoName.isNullOrBlank()) {
+                    val existing = (ipoFeedState.value as? UiState.Success)?.data?.issues?.firstOrNull {
+                        normalizeCompanyKey(it.companyName) == normalizeCompanyKey(targetIpoName)
+                    }
+                    openIpoDeepDive(targetIpoName, existing, forceRefresh = false)
+                }
             }
         }
     }
@@ -490,6 +680,18 @@ class ProfitEarnViewModel(
                 sb.appendLine(
                     "Recently Listed IPOs (<=21d): " + listedList.take(4).joinToString("; ") {
                         "${it.companyName} [Band ${it.priceBandInr}, GMP/Debut ${it.gmpRupeesText}]"
+                    }
+                )
+            }
+        }
+
+        (_dividendState.value as? UiState.Success)?.data?.let { divSnap ->
+            if (divSnap.items.isNotEmpty()) {
+                sb.appendLine(
+                    "Upcoming Indian Stock Dividends: " + divSnap.items.take(6).joinToString("; ") { d ->
+                        val amtText = if (d.dividendAmountInr > 0.0) "₹${String.format(Locale.US, "%.2f", d.dividendAmountInr)}" else "Declared"
+                        val yieldText = if (d.displayYieldPercent > 0.0) String.format(Locale.US, "%.2f%% yield", d.displayYieldPercent) else "yield TBA"
+                        "${d.symbol} (${d.dividendType} $amtText, Ex-Date ${d.exDateDisplay}, $yieldText)"
                     }
                 )
             }

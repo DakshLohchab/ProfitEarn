@@ -1,6 +1,10 @@
 package com.example.ui.components
 
+import androidx.compose.animation.animateColorAsState
+import androidx.compose.animation.core.Spring
+import androidx.compose.animation.core.animateDpAsState
 import androidx.compose.animation.core.animateFloatAsState
+import androidx.compose.animation.core.spring
 import androidx.compose.animation.core.tween
 import androidx.compose.foundation.BorderStroke
 import androidx.compose.foundation.Canvas
@@ -8,6 +12,7 @@ import androidx.compose.foundation.Image
 import androidx.compose.foundation.background
 import androidx.compose.foundation.clickable
 import androidx.compose.foundation.horizontalScroll
+import androidx.compose.foundation.selection.toggleable
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
@@ -18,6 +23,7 @@ import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.Spacer
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.height
+import androidx.compose.foundation.layout.offset
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.layout.width
@@ -36,6 +42,8 @@ import androidx.compose.material.icons.rounded.Info
 import androidx.compose.material.icons.rounded.Key
 import androidx.compose.material.icons.rounded.KeyboardArrowDown
 import androidx.compose.material.icons.rounded.LightMode
+import androidx.compose.material.icons.rounded.NotificationsActive
+import androidx.compose.material.icons.rounded.NotificationsNone
 import androidx.compose.material.icons.rounded.Refresh
 import androidx.compose.material.icons.rounded.Search
 import androidx.compose.material3.DropdownMenu
@@ -63,10 +71,16 @@ import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.Path
 import androidx.compose.ui.graphics.StrokeCap
 import androidx.compose.ui.graphics.drawscope.Stroke
+import androidx.compose.material3.minimumInteractiveComponentSize
+import androidx.compose.ui.draw.rotate
 import androidx.compose.ui.platform.LocalUriHandler
 import androidx.compose.ui.platform.testTag
 import androidx.compose.ui.res.painterResource
 import androidx.compose.ui.res.stringResource
+import androidx.compose.ui.semantics.Role
+import androidx.compose.ui.semantics.contentDescription
+import androidx.compose.ui.semantics.semantics
+import androidx.compose.ui.semantics.stateDescription
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.input.ImeAction
 import androidx.compose.ui.text.style.TextOverflow
@@ -110,8 +124,11 @@ fun ProfitEarnTopHeader(
     selectedModel: FreeLlmModel,
     isDarkTheme: Boolean,
     watchlistCount: Int,
+    alertsEnabled: Boolean,
+    recentAlertsCount: Int,
     onSelectModel: (FreeLlmModel) -> Unit,
     onToggleTheme: () -> Unit,
+    onOpenAlerts: () -> Unit,
     onOpenWatchlist: () -> Unit,
     onOpenCopilot: () -> Unit,
     onGlobalSearch: (String) -> Unit
@@ -210,39 +227,64 @@ fun ProfitEarnTopHeader(
                 // Search Toggle
                 IconButton(
                     onClick = { searchExpanded = !searchExpanded },
-                    modifier = Modifier.testTag("global_search_toggle")
+                    modifier = Modifier
+                        .size(40.dp)
+                        .testTag("global_search_toggle")
                 ) {
                     Icon(
                         imageVector = if (searchExpanded) Icons.Rounded.Close else Icons.Rounded.Search,
                         contentDescription = "Global Search",
-                        tint = MaterialTheme.colorScheme.onSurface
+                        tint = MaterialTheme.colorScheme.onSurface,
+                        modifier = Modifier.size(20.dp)
                     )
                 }
 
-                // Theme Toggle
+                // Seamless Light / Dark Financial Theme Toggle Switch
+                ThemeModeToggleSwitch(
+                    isDarkTheme = isDarkTheme,
+                    onToggle = onToggleTheme,
+                    modifier = Modifier.padding(horizontal = 2.dp)
+                )
+
+                // Push Alerts & Watchlist Notifications
                 IconButton(
-                    onClick = onToggleTheme,
-                    modifier = Modifier.testTag("theme_toggle_button")
+                    onClick = onOpenAlerts,
+                    modifier = Modifier
+                        .size(40.dp)
+                        .testTag("alerts_center_button")
                 ) {
-                    Icon(
-                        imageVector = if (isDarkTheme) Icons.Rounded.LightMode else Icons.Rounded.DarkMode,
-                        contentDescription = "Toggle Dark or Light Mode",
-                        tint = MaterialTheme.colorScheme.onSurface
-                    )
+                    Box {
+                        Icon(
+                            imageVector = if (alertsEnabled) Icons.Rounded.NotificationsActive else Icons.Rounded.NotificationsNone,
+                            contentDescription = "Push Alerts and Notification Settings",
+                            tint = if (alertsEnabled) extended.bullish else MaterialTheme.colorScheme.onSurface,
+                            modifier = Modifier.size(20.dp)
+                        )
+                        if (recentAlertsCount > 0) {
+                            Box(
+                                modifier = Modifier
+                                    .size(7.dp)
+                                    .clip(CircleShape)
+                                    .background(extended.caution)
+                                    .align(Alignment.TopEnd)
+                            )
+                        }
+                    }
                 }
 
                 // Watchlist & Account
                 IconButton(
                     onClick = onOpenWatchlist,
-                    modifier = Modifier.testTag("watchlist_account_button")
+                    modifier = Modifier
+                        .size(40.dp)
+                        .testTag("watchlist_account_button")
                 ) {
-                    Box {
-                        Icon(
-                            imageVector = Icons.Rounded.Bookmark,
-                            contentDescription = "Watchlist and Account",
-                            tint = if (watchlistCount > 0) extended.caution else MaterialTheme.colorScheme.onSurface
-                        )
-                    }
+                    Icon(
+                        imageVector = Icons.Rounded.Bookmark,
+                        contentDescription = "Watchlist and Account",
+                        tint = if (watchlistCount > 0) extended.caution else MaterialTheme.colorScheme.onSurface,
+                        modifier = Modifier.size(20.dp)
+                    )
                 }
 
                 // ProfitEarn Copilot Button
@@ -256,13 +298,13 @@ fun ProfitEarnTopHeader(
                 ) {
                     Row(
                         verticalAlignment = Alignment.CenterVertically,
-                        modifier = Modifier.padding(horizontal = 10.dp, vertical = 8.dp)
+                        modifier = Modifier.padding(horizontal = 8.dp, vertical = 7.dp)
                     ) {
                         Icon(
                             imageVector = Icons.Rounded.AutoAwesome,
                             contentDescription = "Open ProfitEarn Copilot",
                             tint = extended.intelligence,
-                            modifier = Modifier.size(16.dp)
+                            modifier = Modifier.size(15.dp)
                         )
                         Spacer(Modifier.width(4.dp))
                         Text(
@@ -320,6 +362,126 @@ fun ProfitEarnTopHeader(
                         .padding(horizontal = 12.dp, vertical = 6.dp)
                         .testTag("global_search_input")
                 )
+            }
+        }
+    }
+}
+
+/**
+ * Tactile pill-shaped Light / Dark mode toggle switch with spring-animated sliding thumb,
+ * dual Sun/Moon cues, and accessible Switch semantics (minimum 48dp touch target).
+ */
+@Composable
+fun ThemeModeToggleSwitch(
+    isDarkTheme: Boolean,
+    onToggle: () -> Unit,
+    modifier: Modifier = Modifier
+) {
+    val extended = ProfitEarnThemeExtras.colors
+
+    val trackColor by animateColorAsState(
+        targetValue = if (isDarkTheme) extended.elevatedCard else extended.cautionContainer.copy(alpha = 0.85f),
+        animationSpec = tween(durationMillis = 220),
+        label = "theme_switch_track"
+    )
+    val borderColor by animateColorAsState(
+        targetValue = if (isDarkTheme) extended.intelligence.copy(alpha = 0.55f) else extended.caution.copy(alpha = 0.65f),
+        animationSpec = tween(durationMillis = 220),
+        label = "theme_switch_border"
+    )
+    val thumbColor by animateColorAsState(
+        targetValue = if (isDarkTheme) extended.intelligence else extended.caution,
+        animationSpec = tween(durationMillis = 220),
+        label = "theme_switch_thumb"
+    )
+    val thumbOffsetX by animateDpAsState(
+        targetValue = if (isDarkTheme) 24.dp else 2.dp,
+        animationSpec = spring(
+            dampingRatio = Spring.DampingRatioMediumBouncy,
+            stiffness = Spring.StiffnessMedium
+        ),
+        label = "theme_switch_offset"
+    )
+    val iconRotation by animateFloatAsState(
+        targetValue = if (isDarkTheme) 0f else 180f,
+        animationSpec = spring(
+            dampingRatio = Spring.DampingRatioMediumBouncy,
+            stiffness = Spring.StiffnessLow
+        ),
+        label = "theme_switch_rotation"
+    )
+
+    val modeDesc = if (isDarkTheme) "Dark financial mode" else "Light financial mode"
+
+    Box(
+        contentAlignment = Alignment.Center,
+        modifier = modifier
+            .minimumInteractiveComponentSize()
+            .semantics {
+                contentDescription = "Switch between light and dark financial UI theme"
+                stateDescription = modeDesc
+            }
+            .toggleable(
+                value = isDarkTheme,
+                role = Role.Switch,
+                onValueChange = { onToggle() }
+            )
+            .testTag("theme_toggle_switch")
+    ) {
+        Surface(
+            shape = RoundedCornerShape(50),
+            color = trackColor,
+            border = BorderStroke(1.dp, borderColor),
+            modifier = Modifier
+                .width(50.dp)
+                .height(28.dp)
+        ) {
+            Box(
+                modifier = Modifier.fillMaxWidth(),
+                contentAlignment = Alignment.CenterStart
+            ) {
+                // Background passive Sun (left) & Moon (right) cues
+                Row(
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .padding(horizontal = 6.dp),
+                    horizontalArrangement = Arrangement.SpaceBetween,
+                    verticalAlignment = Alignment.CenterVertically
+                ) {
+                    Icon(
+                        imageVector = Icons.Rounded.LightMode,
+                        contentDescription = null,
+                        tint = extended.caution.copy(alpha = if (isDarkTheme) 0.55f else 0.15f),
+                        modifier = Modifier.size(13.dp)
+                    )
+                    Icon(
+                        imageVector = Icons.Rounded.DarkMode,
+                        contentDescription = null,
+                        tint = extended.intelligence.copy(alpha = if (isDarkTheme) 0.15f else 0.65f),
+                        modifier = Modifier.size(13.dp)
+                    )
+                }
+
+                // Sliding active circular thumb
+                Surface(
+                    shape = CircleShape,
+                    color = thumbColor,
+                    shadowElevation = 2.dp,
+                    modifier = Modifier
+                        .offset(x = thumbOffsetX)
+                        .size(22.dp)
+                ) {
+                    Box(contentAlignment = Alignment.Center) {
+                        Icon(
+                            imageVector = if (isDarkTheme) Icons.Rounded.DarkMode else Icons.Rounded.LightMode,
+                            contentDescription = null,
+                            tint = MaterialTheme.colorScheme.onPrimary,
+                            modifier = Modifier
+                                .size(14.dp)
+                                .rotate(iconRotation)
+                        )
+                    }
+                }
             }
         }
     }

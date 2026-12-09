@@ -19,6 +19,8 @@ import androidx.compose.foundation.lazy.items
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.automirrored.rounded.OpenInNew
+import androidx.compose.material.icons.rounded.NotificationsActive
+import androidx.compose.material.icons.rounded.NotificationsOff
 import androidx.compose.material.icons.rounded.TrendingDown
 import androidx.compose.material.icons.rounded.TrendingUp
 import androidx.compose.material3.Button
@@ -57,7 +59,10 @@ fun FiiRadarScreen(
     fiiState: UiState<FiiDiiRadarSnapshot>,
     selectedTimeframe: FlowTimeframe,
     isOpenRouterConfigured: Boolean,
+    fiiAlertsEnabled: Boolean,
+    fiiThresholdCrores: Int,
     onSelectTimeframe: (FlowTimeframe) -> Unit,
+    onOpenAlertsCenter: () -> Unit,
     onRefresh: () -> Unit
 ) {
     val extended = ProfitEarnThemeExtras.colors
@@ -82,6 +87,54 @@ fun FiiRadarScreen(
 
         if (!isOpenRouterConfigured) {
             item { ApiKeyNoticeBanner() }
+        }
+
+        // Quick FII Flow Push Alert Trigger Strip
+        item {
+            Surface(
+                shape = RoundedCornerShape(12.dp),
+                color = if (fiiAlertsEnabled) extended.intelligenceContainer.copy(alpha = 0.45f) else MaterialTheme.colorScheme.surfaceVariant.copy(alpha = 0.5f),
+                border = BorderStroke(
+                    1.dp,
+                    if (fiiAlertsEnabled) extended.intelligence.copy(alpha = 0.45f) else extended.cardBorder
+                ),
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .clickable { onOpenAlertsCenter() }
+                    .testTag("fii_alerts_shortcut_banner")
+            ) {
+                Row(
+                    modifier = Modifier.padding(horizontal = 12.dp, vertical = 10.dp),
+                    verticalAlignment = Alignment.CenterVertically
+                ) {
+                    Icon(
+                        imageVector = if (fiiAlertsEnabled) Icons.Rounded.NotificationsActive else Icons.Rounded.NotificationsOff,
+                        contentDescription = "FII Flow Push Alerts",
+                        tint = if (fiiAlertsEnabled) extended.intelligence else MaterialTheme.colorScheme.onSurfaceVariant,
+                        modifier = Modifier.size(18.dp)
+                    )
+                    Spacer(Modifier.width(8.dp))
+                    val thresholdText = if (fiiThresholdCrores <= 0) "any FII move" else "moves ≥ ₹%,d Cr".format(java.util.Locale.US, fiiThresholdCrores)
+                    Text(
+                        text = if (fiiAlertsEnabled) {
+                            "FII Push Alerts Active • Trigger on $thresholdText"
+                        } else {
+                            "FII Flow Push Alerts Paused • Tap to configure"
+                        },
+                        style = MaterialTheme.typography.labelLarge,
+                        color = if (fiiAlertsEnabled) extended.intelligence else MaterialTheme.colorScheme.onSurfaceVariant,
+                        modifier = Modifier.weight(1f),
+                        maxLines = 1,
+                        overflow = TextOverflow.Ellipsis
+                    )
+                    Text(
+                        text = "Configure",
+                        style = MaterialTheme.typography.labelSmall,
+                        fontWeight = FontWeight.Bold,
+                        color = extended.bullish
+                    )
+                }
+            }
         }
 
         when (fiiState) {

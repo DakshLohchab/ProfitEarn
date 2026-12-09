@@ -68,6 +68,10 @@ data class InvestorGainDetailSnapshot(
     val totalSub: String = "",
     val yearlyFinancials: List<com.example.data.model.IpoFinancialPeriod> = emptyList(),
     val quarterlyFinancials: List<com.example.data.model.IpoFinancialPeriod> = emptyList(),
+    val peerComparisons: List<com.example.data.model.IpoPeerMetricRow> = emptyList(),
+    val ipoPeRatio: Double? = null,
+    val ipoRoePercent: Double? = null,
+    val ipoDebtToEquity: Double? = null,
     val rawFinancialSummary: String = "",
     val rawKeyFacts: String = ""
 )
@@ -1011,6 +1015,7 @@ class LiveDataFetcher(
 
         val yearly = mutableListOf<com.example.data.model.IpoFinancialPeriod>()
         val quarterly = mutableListOf<com.example.data.model.IpoFinancialPeriod>()
+        val peerRows = mutableListOf<com.example.data.model.IpoPeerMetricRow>()
         val keyFacts = mutableListOf<String>()
         val financialNotes = mutableListOf<String>()
         var priceBand = ""
@@ -1021,6 +1026,9 @@ class LiveDataFetcher(
         var niiSub = ""
         var retailSub = ""
         var totalSub = ""
+        var ipoPeRatio: Double? = null
+        var ipoRoePercent: Double? = null
+        var ipoDebtToEquity: Double? = null
 
         tableRegex.findAll(html).forEach { tbl ->
             val rows = trRegex.findAll(tbl.groupValues[1]).map { tr ->
@@ -1090,7 +1098,42 @@ class LiveDataFetcher(
                     financialNotes.add("$label: Rev ₹$rev Cr, PAT ₹$pat Cr, Assets ₹$assets Cr")
                 }
             }
-            // Case 3: Key-value IPO details & subscription tables
+            // Case 2B: Peer Comparison table (Company/Peer | P/E | ROE/RoNW | Debt/Equity)
+            else if (
+                (headerJoined.contains("company") || headerJoined.contains("peer") || headerJoined.contains("name")) &&
+                (headerJoined.contains("p/e") || headerJoined.contains("pe ") || headerJoined.contains("ronw") || headerJoined.contains("roe"))
+            ) {
+                val headers = rows.first().map { it.lowercase() }
+                val nameIdx = headers.indexOfFirst { it.contains("company") || it.contains("peer") || it.contains("name") }.coerceAtLeast(0)
+                val peIdx = headers.indexOfFirst { it.contains("p/e") || it == "pe" || it.contains("pe ratio") }
+                val roeIdx = headers.indexOfFirst { it.contains("roe") || it.contains("ronw") || it.contains("return on net worth") }
+                val deIdx = headers.indexOfFirst { it.contains("debt") || it.contains("d/e") }
+
+                rows.drop(1).forEach { r ->
+                    val comp = r.getOrNull(nameIdx).orEmpty().trim()
+                    if (comp.length < 2 || comp.equals("total", true) || comp.equals("average", true)) return@forEach
+                    val pe = peIdx.takeIf { it in r.indices }?.let { extractOptionalMetric(r[it]) }
+                    val roe = roeIdx.takeIf { it in r.indices }?.let { extractOptionalMetric(r[it]) }
+                    val de = deIdx.takeIf { it in r.indices }?.let { extractOptionalMetric(r[it]) }
+                    if (pe == null && roe == null && de == null) return@forEach
+
+                    val normComp = normalizeCompanyKey(comp)
+                    val normIpo = normalizeCompanyKey(ipoName)
+                    val isSubject = normComp.isNotBlank() && normIpo.isNotBlank() &&
+                        (normComp == normIpo || normComp.contains(normIpo) || normIpo.contains(normComp))
+
+                    peerRows.add(
+                        com.example.data.model.IpoPeerMetricRow(
+                            companyName = comp,
+                            isIpoSubject = isSubject,
+                            peRatio = pe,
+                            roePercent = roe,
+                            debtToEquity = de
+                        )
+                    )
+                }
+            }
+            // Case 3: Key-value IPO details, KPIs & subscription tables
             else {
                 rows.forEach { r ->
                     if (r.size >= 2) {
@@ -1112,7 +1155,19 @@ class LiveDataFetcher(
                                 k == "nii" || k.contains("non-institutional") -> niiSub = v
                                 k == "rii" || k.contains("retail") -> retailSub = v
                                 k == "total" && v.contains("x", true) -> totalSub = v
-                                k.contains("p/e") || k.contains("roe") || k.contains("roce") || k.contains("debt") || k.contains("promoter") -> {
+                                k.contains("p/e") || k == "pe" || k.contains("pe ratio") -> {
+                                    if (ipoPeRatio == null) ipoPeRatio = extractOptionalMetric(v)
+                                    keyFacts.add("${r[0]}: $v")
+                                }
+                                k.contains("roe") || k.contains("ronw") -> {
+                                    if (ipoRoePercent == null) ipoRoePercent = extractOptionalMetric(v)
+                                    keyFacts.add("${r[0]}: $v")
+                                }
+                                k.contains("debt/equity") || k.contains("debt to equity") || k.contains("debt-to-equity") -> {
+                                    if (ipoDebtToEquity == null) ipoDebtToEquity = extractOptionalMetric(v)
+                                    keyFacts.add("${r[0]}: $v")
+                                }
+                                k.contains("roce") || k.contains("debt") || k.contains("promoter") -> {
                                     keyFacts.add("${r[0]}: $v")
                                 }
                             }
@@ -1125,6 +1180,7 @@ class LiveDataFetcher(
         // Order chronological oldest -> newest (InvestorGain often lists newest first)
         val orderedYearly = yearly.distinctBy { it.periodLabel }.sortedBy { financialPeriodSortKey(it.periodLabel) }.takeLast(4)
         val orderedQuarterly = quarterly.distinctBy { it.periodLabel }.sortedBy { financialPeriodSortKey(it.periodLabel) }.takeLast(4)
+        val dedupedPeers = peerRows.distinctBy { normalizeCompanyKey(it.companyName) }.take(6)
 
         return InvestorGainDetailSnapshot(
             ipoName = ipoName,
@@ -1139,9 +1195,22 @@ class LiveDataFetcher(
             totalSub = totalSub,
             yearlyFinancials = orderedYearly,
             quarterlyFinancials = orderedQuarterly,
+            peerComparisons = dedupedPeers,
+            ipoPeRatio = ipoPeRatio,
+            ipoRoePercent = ipoRoePercent,
+            ipoDebtToEquity = ipoDebtToEquity,
             rawFinancialSummary = financialNotes.joinToString(" | "),
             rawKeyFacts = keyFacts.distinct().take(12).joinToString(" | ")
         )
+    }
+
+    private fun extractOptionalMetric(raw: String): Double? {
+        val cleaned = raw.trim()
+        if (cleaned.isBlank() || cleaned == "-" || cleaned == "--" || cleaned.equals("N/A", true) || cleaned.equals("NA", true)) {
+            return null
+        }
+        val m = Regex("(-?\\d+(?:\\.\\d+)?)").find(cleaned.replace(",", "")) ?: return null
+        return m.groupValues[1].toDoubleOrNull()
     }
 
     private fun normalizeFinancialPeriodLabel(raw: String): Pair<String, Boolean> {

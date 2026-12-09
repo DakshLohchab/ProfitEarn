@@ -21,6 +21,8 @@ import androidx.compose.material.icons.automirrored.rounded.Logout
 import androidx.compose.material.icons.rounded.AccountCircle
 import androidx.compose.material.icons.rounded.Close
 import androidx.compose.material.icons.rounded.DeleteOutline
+import androidx.compose.material.icons.rounded.NotificationsActive
+import androidx.compose.material.icons.rounded.NotificationsOff
 import androidx.compose.material3.Card
 import androidx.compose.material3.CardDefaults
 import androidx.compose.material3.ExperimentalMaterial3Api
@@ -55,6 +57,11 @@ fun WatchlistAccountSheet(
     userDisplayName: String?,
     watchlistState: UiState<List<WatchlistItem>>,
     savedVerdictsState: UiState<List<SavedIpoVerdict>>,
+    mutedIpoKeys: Set<String>,
+    anyAlertsEnabled: Boolean,
+    normalizeKey: (String) -> String,
+    onToggleIpoAlertMute: (String) -> Unit,
+    onOpenAlertsCenter: () -> Unit,
     onDismiss: () -> Unit,
     onOpenIpo: (String) -> Unit,
     onOpenStock: (String) -> Unit,
@@ -144,12 +151,47 @@ fun WatchlistAccountSheet(
                 }
             }
 
-            // Watchlist Section
-            Text(
-                text = "Cloud Watchlist",
-                style = MaterialTheme.typography.titleMedium,
-                color = MaterialTheme.colorScheme.onSurface
-            )
+            // Watchlist Section Header with Push Alerts Shortcut
+            Row(
+                modifier = Modifier.fillMaxWidth(),
+                horizontalArrangement = Arrangement.SpaceBetween,
+                verticalAlignment = Alignment.CenterVertically
+            ) {
+                Text(
+                    text = "Cloud Watchlist",
+                    style = MaterialTheme.typography.titleMedium,
+                    color = MaterialTheme.colorScheme.onSurface
+                )
+                Surface(
+                    shape = RoundedCornerShape(10.dp),
+                    color = if (anyAlertsEnabled) extended.bullishContainer.copy(alpha = 0.55f) else MaterialTheme.colorScheme.surfaceVariant,
+                    border = BorderStroke(1.dp, if (anyAlertsEnabled) extended.bullish.copy(alpha = 0.45f) else extended.cardBorder),
+                    modifier = Modifier
+                        .clickable {
+                            onDismiss()
+                            onOpenAlertsCenter()
+                        }
+                        .testTag("watchlist_manage_alerts_chip")
+                ) {
+                    Row(
+                        modifier = Modifier.padding(horizontal = 10.dp, vertical = 6.dp),
+                        verticalAlignment = Alignment.CenterVertically
+                    ) {
+                        Icon(
+                            imageVector = if (anyAlertsEnabled) Icons.Rounded.NotificationsActive else Icons.Rounded.NotificationsOff,
+                            contentDescription = "Manage Push Alerts",
+                            tint = if (anyAlertsEnabled) extended.bullish else MaterialTheme.colorScheme.onSurfaceVariant,
+                            modifier = Modifier.size(15.dp)
+                        )
+                        Spacer(Modifier.width(5.dp))
+                        Text(
+                            text = if (anyAlertsEnabled) "Alerts On" else "Alerts Off",
+                            style = MaterialTheme.typography.labelMedium,
+                            color = if (anyAlertsEnabled) extended.bullish else MaterialTheme.colorScheme.onSurfaceVariant
+                        )
+                    }
+                }
+            }
 
             when (watchlistState) {
                 is UiState.Loading -> Text("Syncing watchlist…", style = MaterialTheme.typography.bodySmall)
@@ -189,6 +231,20 @@ fun WatchlistAccountSheet(
                                             style = MaterialTheme.typography.bodySmall,
                                             color = MaterialTheme.colorScheme.onSurfaceVariant
                                         )
+                                    }
+                                    if (item.itemType == "IPO") {
+                                        val normKey = normalizeKey(item.name)
+                                        val isMuted = mutedIpoKeys.contains(normKey)
+                                        IconButton(
+                                            onClick = { onToggleIpoAlertMute(item.name) },
+                                            modifier = Modifier.testTag("watchlist_ipo_alert_toggle_${item.id}")
+                                        ) {
+                                            Icon(
+                                                imageVector = if (isMuted) Icons.Rounded.NotificationsOff else Icons.Rounded.NotificationsActive,
+                                                contentDescription = if (isMuted) "Enable alerts for ${item.name}" else "Mute alerts for ${item.name}",
+                                                tint = if (isMuted) MaterialTheme.colorScheme.onSurfaceVariant else extended.bullish
+                                            )
+                                        }
                                     }
                                     IconButton(onClick = { onDeleteWatchlist(item.id) }) {
                                         Icon(

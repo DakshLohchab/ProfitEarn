@@ -2,6 +2,7 @@ package com.example.data.repository
 
 import com.example.data.model.BitcoinMetrics
 import com.example.data.model.BitcoinNewsItem
+import com.example.data.model.DividendTrackerSnapshot
 import com.example.data.model.FallingStockReport
 import com.example.data.model.FallingStocksSnapshot
 import com.example.data.model.FiiActiveStockItem
@@ -16,11 +17,13 @@ import com.example.data.model.IpoDeepDiveVerdict
 import com.example.data.model.IpoFeedSnapshot
 import com.example.data.model.IpoFinancialPeriod
 import com.example.data.model.IpoIssue
+import com.example.data.model.IpoPeerMetricRow
 import com.example.data.model.IpoStatus
 import com.example.data.model.MacroNewsItem
 import com.example.data.model.NewsCitation
 import com.example.data.model.SectorFlowItem
 import com.example.data.model.TickerQuote
+import com.example.data.network.DividendLiveFetcher
 import com.example.data.network.FiiDiiLiveData
 import com.example.data.network.FiiDiiLiveFetcher
 import com.example.data.network.InvestorGainDetailSnapshot
@@ -41,6 +44,7 @@ import java.util.Locale
 class FinancialIntelligenceRepository(
     val liveDataFetcher: LiveDataFetcher = LiveDataFetcher(),
     val fiiDiiLiveFetcher: FiiDiiLiveFetcher = FiiDiiLiveFetcher(),
+    val dividendLiveFetcher: DividendLiveFetcher = DividendLiveFetcher(liveDataFetcher),
     val openRouterClient: OpenRouterClient = OpenRouterClient(),
     private val cache: TtlCache = TtlCache()
 ) {
@@ -66,6 +70,19 @@ class FinancialIntelligenceRepository(
             cache.put(cacheKey, quotes)
         }
         return quotes
+    }
+
+    // --- 1B. Live Indian Stock Dividend Tracker ---
+
+    suspend fun getDividendTracker(forceRefresh: Boolean = false): DividendTrackerSnapshot {
+        val todayIso = LiveDataFetcher.todayIstIso()
+        val cacheKey = "indian_dividends_$todayIso"
+        cache.get<DividendTrackerSnapshot>(cacheKey, forceRefresh)?.let { return it }
+        val snapshot = dividendLiveFetcher.fetchLiveDividendTracker()
+        if (snapshot.items.isNotEmpty() || snapshot.newsHeadlines.isNotEmpty()) {
+            cache.put(cacheKey, snapshot)
+        }
+        return snapshot
     }
 
     // --- 2. Module A: InvestorGain-Powered Date-Validated IPO Intelligence Hub ---
@@ -749,6 +766,23 @@ class FinancialIntelligenceRepository(
                 if (igDetails.rawFinancialSummary.isNotBlank()) {
                     append("\nInvestorGain Audited Company Financials (₹ Crores): ${igDetails.rawFinancialSummary}")
                 }
+                val subjectKpis = listOfNotNull(
+                    igDetails.ipoPeRatio?.let { String.format(Locale.US, "P/E=%.2fx", it) },
+                    igDetails.ipoRoePercent?.let { String.format(Locale.US, "ROE=%.2f%%", it) },
+                    igDetails.ipoDebtToEquity?.let { String.format(Locale.US, "Debt/Equity=%.2fx", it) }
+                )
+                if (subjectKpis.isNotEmpty()) {
+                    append("\nInvestorGain Verified IPO Valuation KPIs ($cleanName): ${subjectKpis.joinToString(", ")}")
+                }
+                if (igDetails.peerComparisons.isNotEmpty()) {
+                    val peerSummary = igDetails.peerComparisons.joinToString(" | ") { row ->
+                        val pe = row.peRatio?.let { String.format(Locale.US, "%.1fx", it) } ?: "N/A"
+                        val roe = row.roePercent?.let { String.format(Locale.US, "%.1f%%", it) } ?: "N/A"
+                        val de = row.debtToEquity?.let { String.format(Locale.US, "%.2fx", it) } ?: "N/A"
+                        "${row.companyName} (P/E=$pe, ROE=$roe, D/E=$de)"
+                    }
+                    append("\nInvestorGain Verified Peer Comparison Table: $peerSummary")
+                }
             }
         }
 
@@ -818,18 +852,21 @@ class FinancialIntelligenceRepository(
             - quarterlyFinancials: chronological array (oldest to newest, 0 to 4 items) of verified quarterly or interim stub figures in ₹ Crores (e.g. "Q1 FY26", "6M FY26", "9M FY26"), same schema as yearlyFinancials
             - financialUnitLabel: "₹ Crores"
             - financialDataNote: 1 short transparent sentence stating which audited financial periods were found
+            - peerComparisons: array (0 to 5 items) comparing "$cleanName" against 2 to 4 real NSE/BSE listed Indian industry peers. First item should be "$cleanName" with isIpoSubject=true (using InvestorGain KPIs above if present), followed by listed competitors with isIpoSubject=false. Schema per item: { "companyName": string, "ticker": string (NSE symbol like "TCS" or ""), "isIpoSubject": boolean, "peRatio": number or null, "roePercent": number or null, "debtToEquity": number or null }. STRICT RULE: prioritize InvestorGain peer rows & KPIs above and verified RHP/NSE filings; set any unknown ratio to null; return [] if this is an early DRHP with no disclosed peers or valuation ratios — NEVER invent numbers.
+            - peerComparisonNote: 1 crisp plain-English beginner sentence comparing "$cleanName"'s price (P/E), profit efficiency (ROE), and loans (Debt-to-Equity) against its listed industry peers
             - goodForListingGain: one of "Yes", "No", "Moderate"
             - projectedListingPriceRange: string in ₹ (or "Awaiting Price Band / GMP")
             - expectedGainPercentRange: string (e.g., "+22% to +31%" or "Awaiting GMP")
             - gmpAndMomentumNote: 2 sentences explaining GMP, QIB/NII momentum, and market mood
             - goodForLongTerm: one of "Yes", "No", "Wait for Dip"
-            - revenuePatGrowth: string summarizing revenue/PAT trajectory
-            - peVsPeers: string comparing P/E valuation vs listed Indian peers
-            - roeRoce: string
-            - debtToEquity: string
-            - promoterHoldingPostIssue: string
-            - businessMoat: 1-2 sentences
-            - drhpRisks: array of 3 concise DRHP/RHP risk strings
+            - longTermSimpleVerdictSummary: 2-3 very simple, warm sentences written for someone who knows ZERO about the stock market explaining whether this company is worth holding for 3-5+ years and why (avoid raw acronyms like ROE/ROCE/P/E/PAT — use plain everyday words like "profit made per ₹100 invested", "share price vs profits", "loans", and "sales growth")
+            - revenuePatGrowth: concise plain-English summary of sales and profit growth with exact figures if available
+            - peVsPeers: concise plain-English summary of whether the IPO share price looks fair, cheap, or expensive compared to similar companies
+            - roeRoce: concise plain-English summary of profit efficiency (e.g. "Earns ~₹18 profit per ₹100 of owners' money (18% ROE) — strong" or "Not disclosed yet in retrieved filings")
+            - debtToEquity: concise plain-English summary of company loans (e.g. "Very low loans (0.2x) — safe balance sheet" or "Not disclosed yet in retrieved filings")
+            - promoterHoldingPostIssue: concise plain-English summary of how much founders still own after the IPO
+            - businessMoat: 1-2 plain-English sentences on why customers choose this company over rivals
+            - drhpRisks: array of 3 simple, plain-English watchout risks for a first-time investor (no confusing jargon)
         """.trimIndent()
 
         val result = openRouterClient.complete(
@@ -880,6 +917,11 @@ class FinancialIntelligenceRepository(
             val llmUpper = json.optDouble("upperPriceInr", resolvedUpperPrice).let { if (it.isNaN() || it <= 0.0) resolvedUpperPrice else it }
             val llmLot = json.optInt("lotSize", resolvedLotSize).let { if (it <= 0) resolvedLotSize else it }
             val llmGmp = json.optDouble("gmpPercentEstimate", resolvedGmpPct).let { if (it.isNaN()) resolvedGmpPct else it }
+            val llmPeers = parsePeerComparisons(json.optJSONArray("peerComparisons"), cleanName)
+            val finalPeers = mergePeerComparisons(igDetails, llmPeers, cleanName)
+            val finalPeerNote = json.optString("peerComparisonNote", "").trim().ifBlank {
+                buildPeerComparisonTakeaway(cleanName, finalPeers)
+            }
 
             IpoDeepDiveVerdict(
                 ipoName = cleanName,
@@ -899,18 +941,27 @@ class FinancialIntelligenceRepository(
                 quarterlyFinancials = finalQuarterly,
                 financialUnitLabel = json.optString("financialUnitLabel", "₹ Crores").ifBlank { "₹ Crores" },
                 financialDataNote = json.optString("financialDataNote", "").ifBlank { defaultFinNote },
+                peerComparisons = finalPeers,
+                peerComparisonNote = finalPeerNote,
                 goodForListingGain = json.optString("goodForListingGain", "Moderate"),
                 projectedListingPriceRange = json.optString("projectedListingPriceRange", resolvedPriceBand),
                 expectedGainPercentRange = json.optString("expectedGainPercentRange", resolvedGmpText),
                 gmpAndMomentumNote = json.optString("gmpAndMomentumNote", "Based on latest live InvestorGain GMP and institutional bidding trends."),
                 goodForLongTerm = json.optString("goodForLongTerm", "Wait for Dip"),
+                longTermSimpleVerdictSummary = json.optString("longTermSimpleVerdictSummary", "").ifBlank {
+                    buildFallbackLongTermSummary(
+                        companyName = cleanName,
+                        goodForLongTerm = json.optString("goodForLongTerm", "Wait for Dip"),
+                        series = finalYearly.ifEmpty { finalQuarterly }
+                    )
+                },
                 scorecard = FundamentalScorecard(
-                    revenuePatGrowth = json.optString("revenuePatGrowth", igDetails?.rawFinancialSummary?.ifBlank { "Not disclosed in retrieved snippets" } ?: "Not disclosed in retrieved snippets"),
-                    peVsPeers = json.optString("peVsPeers", "Not disclosed in retrieved snippets"),
-                    roeRoce = json.optString("roeRoce", "Not disclosed in retrieved snippets"),
-                    debtToEquity = json.optString("debtToEquity", "Not disclosed in retrieved snippets"),
-                    promoterHoldingPostIssue = json.optString("promoterHoldingPostIssue", igDetails?.freshVsOfs?.ifBlank { "Check RHP" } ?: "Check RHP"),
-                    businessMoat = json.optString("businessMoat", "Evaluate competitive positioning against listed peers."),
+                    revenuePatGrowth = json.optString("revenuePatGrowth", igDetails?.rawFinancialSummary?.ifBlank { "Not published yet — check official IPO filing before holding long term" } ?: "Not published yet — check official IPO filing before holding long term"),
+                    peVsPeers = json.optString("peVsPeers", "Price comparison with similar companies not published yet"),
+                    roeRoce = json.optString("roeRoce", "Profit per ₹100 invested (ROE) not published in retrieved data yet"),
+                    debtToEquity = json.optString("debtToEquity", "Loan levels not published in retrieved data yet"),
+                    promoterHoldingPostIssue = json.optString("promoterHoldingPostIssue", igDetails?.freshVsOfs?.ifBlank { "Founder ownership details pending in final filing" } ?: "Founder ownership details pending in final filing"),
+                    businessMoat = json.optString("businessMoat", "Check how easily competitors can copy this company's products or brand before holding for 3–5+ years."),
                     drhpRisks = risks
                 ),
                 citations = citations,
@@ -1003,6 +1054,18 @@ class FinancialIntelligenceRepository(
             else -> 56
         }
 
+        val directPeers = mergePeerComparisons(igDetails, emptyList(), cleanName)
+        val directPeerNote = buildPeerComparisonTakeaway(cleanName, directPeers)
+        val peSummary = igDetails?.ipoPeRatio?.let {
+            String.format(Locale.US, "IPO P/E ratio is %.1fx based on InvestorGain KPIs — compare against listed industry peers in the table above.", it)
+        } ?: "Check whether the IPO share price is cheaper or pricier than similar listed companies via the InvestorGain link below."
+        val roeSummary = igDetails?.ipoRoePercent?.let {
+            String.format(Locale.US, "Earns ~₹%.1f profit per ₹100 of owners' money (%.1f%% ROE) per InvestorGain filings.", it, it)
+        } ?: "Check how much profit the company earns per ₹100 of owners' money (aim for 15%+ over 3 years) in the InvestorGain Key Facts link."
+        val debtSummary = igDetails?.ipoDebtToEquity?.let {
+            String.format(Locale.US, "Debt-to-Equity ratio is %.2fx per InvestorGain filings (%s).", it, if (it <= 0.5) "low loans — safer balance sheet" else if (it <= 1.2) "moderate loans" else "high debt load — watch carefully")
+        } ?: "Check total company loans vs. its own money in the Balance Sheet — lower loans mean lower risk."
+
         return IpoDeepDiveVerdict(
             ipoName = cleanName,
             liveStatusLabel = resolvedStatusLabel,
@@ -1023,6 +1086,8 @@ class FinancialIntelligenceRepository(
             } else {
                 "Audited financial tables were not found on InvestorGain for this issue yet."
             },
+            peerComparisons = directPeers,
+            peerComparisonNote = directPeerNote,
             goodForListingGain = when {
                 resolvedGmpPct >= 15.0 -> "Yes"
                 resolvedGmpPct >= 5.0 -> "Moderate"
@@ -1032,22 +1097,217 @@ class FinancialIntelligenceRepository(
             expectedGainPercentRange = resolvedGmpText,
             gmpAndMomentumNote = "InvestorGain live GMP: $resolvedGmpText • $niftyCue.",
             goodForLongTerm = if (series.isNotEmpty() && series.last().profitCrores > 0) "Wait for Dip" else "No",
+            longTermSimpleVerdictSummary = buildFallbackLongTermSummary(
+                companyName = cleanName,
+                goodForLongTerm = if (series.isNotEmpty() && series.last().profitCrores > 0) "Wait for Dip" else "No",
+                series = series
+            ),
             scorecard = FundamentalScorecard(
                 revenuePatGrowth = revPatSummary,
-                peVsPeers = "Check InvestorGain RHP & peer comparison link below",
-                roeRoce = "See InvestorGain Key Facts & RHP",
-                debtToEquity = "See InvestorGain Balance Sheet",
-                promoterHoldingPostIssue = igDetails?.freshVsOfs?.ifBlank { "Check RHP" } ?: "Check RHP",
-                businessMoat = igDetails?.rawKeyFacts?.ifBlank { "Review InvestorGain live report and citations below." } ?: "Review InvestorGain live report and citations below.",
+                peVsPeers = peSummary,
+                roeRoce = roeSummary,
+                debtToEquity = debtSummary,
+                promoterHoldingPostIssue = igDetails?.freshVsOfs?.ifBlank { "Check how much of the company founders still keep after the IPO (50%+ is reassuring)." } ?: "Check how much of the company founders still keep after the IPO (50%+ is reassuring).",
+                businessMoat = igDetails?.rawKeyFacts?.ifBlank { "Check what makes customers stay loyal to $cleanName over competitors before holding for 3–5+ years." } ?: "Check what makes customers stay loyal to $cleanName over competitors before holding for 3–5+ years.",
                 drhpRisks = listOf(
-                    "Verify official NSE/BSE RHP dates, Day-3 QIB demand, and valuation multiples before bidding.",
-                    "Grey Market Premium (GMP) is unofficial and can shift quickly before listing."
+                    "Wait for at least 1–2 quarterly results after listing if you are a beginner buying for 3–5+ years.",
+                    "Unofficial grey market hype (GMP) reflects short-term buzz, not long-term business strength."
                 )
             ),
             citations = citations,
             modelUsed = modelLabel,
             aiGrounded = false
         )
+    }
+
+    private fun parsePeerComparisons(arr: JSONArray?, ipoName: String): List<IpoPeerMetricRow> {
+        if (arr == null || arr.length() == 0) return emptyList()
+        val ipoKey = liveDataFetcher.normalizeCompanyKey(ipoName)
+        val parsed = mutableListOf<IpoPeerMetricRow>()
+        for (i in 0 until arr.length()) {
+            val o = arr.optJSONObject(i) ?: continue
+            val name = o.optString("companyName", "").trim()
+            if (name.isBlank()) continue
+            val ticker = o.optString("ticker", "").trim().uppercase().take(16)
+            val pe = if (o.has("peRatio") && !o.isNull("peRatio")) {
+                o.optDouble("peRatio", Double.NaN).takeIf { !it.isNaN() && it > 0.0 && it <= 1500.0 }
+            } else null
+            val roe = if (o.has("roePercent") && !o.isNull("roePercent")) {
+                o.optDouble("roePercent", Double.NaN).takeIf { !it.isNaN() && it >= -200.0 && it <= 300.0 }
+            } else null
+            val de = if (o.has("debtToEquity") && !o.isNull("debtToEquity")) {
+                o.optDouble("debtToEquity", Double.NaN).takeIf { !it.isNaN() && it >= 0.0 && it <= 50.0 }
+            } else null
+            if (pe == null && roe == null && de == null) continue
+            val rowKey = liveDataFetcher.normalizeCompanyKey(name)
+            val isSubject = o.optBoolean("isIpoSubject", false) ||
+                (ipoKey.length >= 4 && rowKey.isNotBlank() && (rowKey.contains(ipoKey) || ipoKey.contains(rowKey)))
+            parsed.add(
+                IpoPeerMetricRow(
+                    companyName = if (isSubject) ipoName else name,
+                    ticker = if (isSubject) "" else ticker,
+                    isIpoSubject = isSubject,
+                    peRatio = pe,
+                    roePercent = roe,
+                    debtToEquity = de
+                )
+            )
+        }
+        return parsed.take(6)
+    }
+
+    private fun mergePeerComparisons(
+        igDetails: InvestorGainDetailSnapshot?,
+        llmPeers: List<IpoPeerMetricRow>,
+        ipoName: String
+    ): List<IpoPeerMetricRow> {
+        val igRows = igDetails?.peerComparisons.orEmpty()
+        val ipoKey = liveDataFetcher.normalizeCompanyKey(ipoName)
+
+        val igSubjectFromTable = igRows.firstOrNull { it.isIpoSubject }
+        val llmSubject = llmPeers.firstOrNull { it.isIpoSubject }
+
+        val subjectPe = igDetails?.ipoPeRatio ?: igSubjectFromTable?.peRatio ?: llmSubject?.peRatio
+        val subjectRoe = igDetails?.ipoRoePercent ?: igSubjectFromTable?.roePercent ?: llmSubject?.roePercent
+        val subjectDe = igDetails?.ipoDebtToEquity ?: igSubjectFromTable?.debtToEquity ?: llmSubject?.debtToEquity
+
+        val mergedCompetitors = linkedMapOf<String, IpoPeerMetricRow>()
+
+        // 1. Authoritative InvestorGain peer rows first
+        for (row in igRows) {
+            if (row.isIpoSubject) continue
+            val key = liveDataFetcher.normalizeCompanyKey(row.companyName)
+            if (key.isBlank() || (ipoKey.length >= 4 && (key.contains(ipoKey) || ipoKey.contains(key)))) continue
+            mergedCompetitors[key] = row
+        }
+
+        // 2. Enrich missing fields or append grounded listed rivals from LLM output
+        for (row in llmPeers) {
+            if (row.isIpoSubject) continue
+            val key = liveDataFetcher.normalizeCompanyKey(row.companyName)
+            if (key.isBlank() || (ipoKey.length >= 4 && (key.contains(ipoKey) || ipoKey.contains(key)))) continue
+            val existing = mergedCompetitors[key]
+            if (existing != null) {
+                mergedCompetitors[key] = existing.copy(
+                    ticker = existing.ticker.ifBlank { row.ticker },
+                    peRatio = existing.peRatio ?: row.peRatio,
+                    roePercent = existing.roePercent ?: row.roePercent,
+                    debtToEquity = existing.debtToEquity ?: row.debtToEquity
+                )
+            } else if (mergedCompetitors.size < 4) {
+                mergedCompetitors[key] = row.copy(isIpoSubject = false)
+            }
+        }
+
+        val competitorsList = mergedCompetitors.values
+            .filter { it.peRatio != null || it.roePercent != null || it.debtToEquity != null }
+            .take(4)
+
+        val hasSubjectMetrics = subjectPe != null || subjectRoe != null || subjectDe != null
+        val result = mutableListOf<IpoPeerMetricRow>()
+        if (hasSubjectMetrics || competitorsList.isNotEmpty()) {
+            if (hasSubjectMetrics) {
+                result.add(
+                    IpoPeerMetricRow(
+                        companyName = ipoName,
+                        ticker = "IPO",
+                        isIpoSubject = true,
+                        peRatio = subjectPe,
+                        roePercent = subjectRoe,
+                        debtToEquity = subjectDe
+                    )
+                )
+            }
+            result.addAll(competitorsList)
+        }
+        return result.take(5)
+    }
+
+    private fun buildPeerComparisonTakeaway(
+        ipoName: String,
+        rows: List<IpoPeerMetricRow>
+    ): String {
+        if (rows.isEmpty()) return ""
+        val subject = rows.firstOrNull { it.isIpoSubject }
+        val peers = rows.filter { !it.isIpoSubject }
+        if (subject == null || peers.isEmpty()) {
+            return if (subject != null) {
+                "Verified valuation ratios for $ipoName loaded from InvestorGain; listed competitor ratios will appear once RHP peer tables publish."
+            } else {
+                "Listed industry rivals shown for valuation context; $ipoName's final P/E and ROE depend on upper price band & RHP disclosures."
+            }
+        }
+
+        val avgPe = peers.mapNotNull { it.peRatio }.takeIf { it.isNotEmpty() }?.average()
+        val avgRoe = peers.mapNotNull { it.roePercent }.takeIf { it.isNotEmpty() }?.average()
+        val parts = mutableListOf<String>()
+
+        if (subject.peRatio != null && avgPe != null && avgPe > 0.0) {
+            val relation = when {
+                subject.peRatio < avgPe * 0.9 -> "cheaper than"
+                subject.peRatio > avgPe * 1.15 -> "pricier than"
+                else -> "in line with"
+            }
+            parts.add(
+                String.format(
+                    Locale.US,
+                    "priced %s the peer average (P/E %.1fx vs %.1fx)",
+                    relation, subject.peRatio, avgPe
+                )
+            )
+        }
+        if (subject.roePercent != null && avgRoe != null) {
+            val roeLabel = if (subject.roePercent >= avgRoe) "stronger" else "lower"
+            parts.add(
+                String.format(
+                    Locale.US,
+                    "with %s profit efficiency (ROE %.1f%% vs %.1f%%)",
+                    roeLabel, subject.roePercent, avgRoe
+                )
+            )
+        }
+        if (subject.debtToEquity != null) {
+            val debtLabel = when {
+                subject.debtToEquity <= 0.35 -> "a very low debt load"
+                subject.debtToEquity <= 0.9 -> "manageable debt"
+                else -> "higher leverage"
+            }
+            parts.add(String.format(Locale.US, "and %s (%.2fx D/E)", debtLabel, subject.debtToEquity))
+        }
+
+        return if (parts.isNotEmpty()) {
+            "$ipoName is ${parts.joinToString(" ")}."
+        } else {
+            "Compare $ipoName's valuation, profitability, and debt side-by-side against listed Indian industry peers."
+        }
+    }
+
+    private fun buildFallbackLongTermSummary(
+        companyName: String,
+        goodForLongTerm: String,
+        series: List<IpoFinancialPeriod>
+    ): String {
+        val latest = series.lastOrNull()
+        val first = series.firstOrNull()
+        val profitNote = when {
+            latest != null && first != null && series.size >= 2 && latest.profitCrores > 0 && latest.revenueCrores >= first.revenueCrores ->
+                "$companyName is profitable and its total sales have grown from ₹${String.format(Locale.US, "%.1f", first.revenueCrores)} Cr to ₹${String.format(Locale.US, "%.1f", latest.revenueCrores)} Cr."
+            latest != null && latest.profitCrores > 0 ->
+                "$companyName is currently making a profit (₹${String.format(Locale.US, "%.1f", latest.profitCrores)} Cr in ${latest.periodLabel})."
+            latest != null && latest.profitCrores < 0 ->
+                "$companyName reported a loss in its latest filing (${latest.periodLabel}), which adds risk for long-term beginners."
+            else ->
+                "Full multi-year sales and profit history for $companyName is still limited."
+        }
+        val guidance = when {
+            goodForLongTerm.equals("Yes", ignoreCase = true) ->
+                "For a 3–5+ year horizon, the business shows encouraging fundamentals—just make sure you are comfortable holding through market ups and downs."
+            goodForLongTerm.equals("No", ignoreCase = true) ->
+                "For beginners looking to hold 3–5+ years, it is safer to skip for now and wait until the company proves steady profits and fair pricing."
+            else ->
+                "For a 3–5+ year hold, beginners can let the IPO list first and watch 1–2 quarters of results before investing at a calmer price."
+        }
+        return "$profitNote $guidance"
     }
 
     private fun parseFinancialPeriods(arr: JSONArray?): List<IpoFinancialPeriod> {

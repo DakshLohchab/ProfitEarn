@@ -4,6 +4,7 @@
     <string name="sign_in_with_google">Sign in with Google</string>
     <string name="sign_in_subtitle">Sync your IPO watchlist, saved verdicts, lot calculations, and ProfitEarn Copilot threads across devices.</string>
     <string name="tab_ipo_hub">IPO Hub</string>
+    <string name="tab_dividends">Dividends</string>
     <string name="tab_global_btc">Global &amp; BTC</string>
     <string name="tab_falling_stocks">Falling Stocks</string>
     <string name="tab_fii_radar">FII Radar</string>
@@ -17,4 +18,7 @@
     <string name="refresh_action">Refresh</string>
     <string name="watchlist_title">Saved Watchlist &amp; Verdicts</string>
     <string name="sign_out_action">Sign out</string>
+    <string name="ipo_calc_title">IPO Profit &amp; Listing Calculator</string>
+    <string name="ipo_calc_subtitle">Estimate capital, listing gains, and post-tax returns instantly</string>
+    <string name="ipo_calc_cta">IPO Profit &amp; Listing Gains Calculator</string>
 </resources>

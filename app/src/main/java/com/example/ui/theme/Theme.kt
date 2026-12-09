@@ -1,6 +1,9 @@
 package com.example.ui.theme
 
+import androidx.compose.animation.animateColorAsState
+import androidx.compose.animation.core.tween
 import androidx.compose.foundation.shape.RoundedCornerShape
+import androidx.compose.material3.ColorScheme
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.Shapes
 import androidx.compose.material3.darkColorScheme
@@ -117,16 +120,70 @@ val ProfitEarnShapes = Shapes(
 )
 
 @Composable
+private fun animateThemeColor(targetValue: Color): Color =
+    animateColorAsState(
+        targetValue = targetValue,
+        animationSpec = tween(durationMillis = 220),
+        label = "profitearn_theme_color"
+    ).value
+
+@Composable
+private fun animateColorScheme(target: ColorScheme): ColorScheme = target.copy(
+    primary = animateThemeColor(target.primary),
+    onPrimary = animateThemeColor(target.onPrimary),
+    primaryContainer = animateThemeColor(target.primaryContainer),
+    onPrimaryContainer = animateThemeColor(target.onPrimaryContainer),
+    secondary = animateThemeColor(target.secondary),
+    onSecondary = animateThemeColor(target.onSecondary),
+    secondaryContainer = animateThemeColor(target.secondaryContainer),
+    onSecondaryContainer = animateThemeColor(target.onSecondaryContainer),
+    tertiary = animateThemeColor(target.tertiary),
+    onTertiary = animateThemeColor(target.onTertiary),
+    tertiaryContainer = animateThemeColor(target.tertiaryContainer),
+    onTertiaryContainer = animateThemeColor(target.onTertiaryContainer),
+    background = animateThemeColor(target.background),
+    onBackground = animateThemeColor(target.onBackground),
+    surface = animateThemeColor(target.surface),
+    onSurface = animateThemeColor(target.onSurface),
+    surfaceVariant = animateThemeColor(target.surfaceVariant),
+    onSurfaceVariant = animateThemeColor(target.onSurfaceVariant),
+    outline = animateThemeColor(target.outline),
+    outlineVariant = animateThemeColor(target.outlineVariant),
+    error = animateThemeColor(target.error),
+    onError = animateThemeColor(target.onError),
+    errorContainer = animateThemeColor(target.errorContainer),
+    onErrorContainer = animateThemeColor(target.onErrorContainer)
+)
+
+@Composable
+private fun animateExtendedColors(target: ProfitEarnExtendedColors): ProfitEarnExtendedColors =
+    ProfitEarnExtendedColors(
+        bullish = animateThemeColor(target.bullish),
+        bullishContainer = animateThemeColor(target.bullishContainer),
+        bearish = animateThemeColor(target.bearish),
+        bearishContainer = animateThemeColor(target.bearishContainer),
+        caution = animateThemeColor(target.caution),
+        cautionContainer = animateThemeColor(target.cautionContainer),
+        intelligence = animateThemeColor(target.intelligence),
+        intelligenceContainer = animateThemeColor(target.intelligenceContainer),
+        cardBorder = animateThemeColor(target.cardBorder),
+        elevatedCard = animateThemeColor(target.elevatedCard)
+    )
+
+@Composable
 fun ProfitEarnTheme(
     darkTheme: Boolean = true,
     content: @Composable () -> Unit
 ) {
-    val colorScheme = if (darkTheme) ProfitEarnDarkColorScheme else ProfitEarnLightColorScheme
-    val extendedColors = if (darkTheme) DarkExtendedColors else LightExtendedColors
+    val targetScheme = if (darkTheme) ProfitEarnDarkColorScheme else ProfitEarnLightColorScheme
+    val targetExtended = if (darkTheme) DarkExtendedColors else LightExtendedColors
 
-    CompositionLocalProvider(LocalProfitEarnColors provides extendedColors) {
+    val animatedScheme = animateColorScheme(targetScheme)
+    val animatedExtended = animateExtendedColors(targetExtended)
+
+    CompositionLocalProvider(LocalProfitEarnColors provides animatedExtended) {
         MaterialTheme(
-            colorScheme = colorScheme,
+            colorScheme = animatedScheme,
             typography = ProfitEarnTypography,
             shapes = ProfitEarnShapes,
             content = content

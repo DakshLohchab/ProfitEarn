@@ -31,7 +31,6 @@ import androidx.compose.material.icons.rounded.Close
 import androidx.compose.material.icons.rounded.CloudDone
 import androidx.compose.material.icons.rounded.Refresh
 import androidx.compose.material.icons.rounded.Search
-import androidx.compose.material.icons.rounded.WarningAmber
 import androidx.compose.material3.Button
 import androidx.compose.material3.Card
 import androidx.compose.material3.CardDefaults
@@ -39,7 +38,6 @@ import androidx.compose.material3.CircularProgressIndicator
 import androidx.compose.material3.ExperimentalMaterial3Api
 import androidx.compose.material3.FilterChip
 import androidx.compose.material3.FilterChipDefaults
-import androidx.compose.material3.HorizontalDivider
 import androidx.compose.material3.Icon
 import androidx.compose.material3.IconButton
 import androidx.compose.material3.MaterialTheme
@@ -69,10 +67,11 @@ import com.example.data.model.IpoIssue
 import com.example.data.model.IpoStatus
 import com.example.data.model.UiState
 import com.example.ui.components.ApiKeyNoticeBanner
-import com.example.ui.components.BeginnerScorecardRow
 import com.example.ui.components.BeginnerSummaryAndTagsCard
 import com.example.ui.components.CitationChipRow
 import com.example.ui.components.IpoFinancialsChartCard
+import com.example.ui.components.IpoPeerComparisonCard
+import com.example.ui.components.LongTermBeginnerGuideCard
 import com.example.ui.components.ModuleHeaderRow
 import com.example.ui.components.ScoreGaugeCanvas
 import com.example.ui.components.SebiDisclaimerFooter
@@ -90,7 +89,8 @@ fun IpoHubScreen(
     onRefresh: () -> Unit,
     onAnalyzeIpo: (String, IpoIssue?) -> Unit,
     onToggleWatchlist: (IpoIssue) -> Unit,
-    onOpenMorningBrief: () -> Unit
+    onOpenMorningBrief: () -> Unit,
+    onOpenProfitCalculator: (IpoIssue?) -> Unit
 ) {
     val extended = ProfitEarnThemeExtras.colors
     var directIpoQuery by remember { mutableStateOf("") }
@@ -211,6 +211,43 @@ fun IpoHubScreen(
                                     .weight(1f)
                                     .testTag("ipo_filter_${status.name.lowercase()}")
                             )
+                        }
+                    }
+
+                    Surface(
+                        shape = RoundedCornerShape(10.dp),
+                        color = extended.bullishContainer.copy(alpha = 0.5f),
+                        border = BorderStroke(1.dp, extended.bullish.copy(alpha = 0.45f)),
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .clickable { onOpenProfitCalculator(null) }
+                            .testTag("open_ipo_profit_calculator_banner")
+                    ) {
+                        Row(
+                            modifier = Modifier.padding(horizontal = 12.dp, vertical = 10.dp),
+                            verticalAlignment = Alignment.CenterVertically
+                        ) {
+                            Icon(
+                                Icons.Rounded.Calculate,
+                                contentDescription = "IPO Profit Calculator",
+                                tint = extended.bullish,
+                                modifier = Modifier.size(18.dp)
+                            )
+                            Spacer(Modifier.width(8.dp))
+                            Column(modifier = Modifier.weight(1f)) {
+                                Text(
+                                    text = "IPO Profit & Listing Gains Calculator",
+                                    style = MaterialTheme.typography.labelLarge,
+                                    color = extended.bullish
+                                )
+                                Text(
+                                    text = "Estimate returns by lot size, applied shares & target listing price",
+                                    style = MaterialTheme.typography.labelSmall,
+                                    color = MaterialTheme.colorScheme.onSurfaceVariant,
+                                    maxLines = 1,
+                                    overflow = TextOverflow.Ellipsis
+                                )
+                            }
                         }
                     }
 
@@ -357,7 +394,8 @@ fun IpoHubScreen(
                                         issue = nextUpcoming,
                                         isWatched = isWatched,
                                         onClick = { onAnalyzeIpo(nextUpcoming.companyName, nextUpcoming) },
-                                        onToggleWatchlist = { onToggleWatchlist(nextUpcoming) }
+                                        onToggleWatchlist = { onToggleWatchlist(nextUpcoming) },
+                                        onOpenCalculator = { onOpenProfitCalculator(nextUpcoming) }
                                     )
                                 }
                             }
@@ -369,7 +407,8 @@ fun IpoHubScreen(
                                     issue = issue,
                                     isWatched = isWatched,
                                     onClick = { onAnalyzeIpo(issue.companyName, issue) },
-                                    onToggleWatchlist = { onToggleWatchlist(issue) }
+                                    onToggleWatchlist = { onToggleWatchlist(issue) },
+                                    onOpenCalculator = { onOpenProfitCalculator(issue) }
                                 )
                             }
                         }
@@ -411,7 +450,8 @@ fun IpoHubScreen(
                                     issue = issue,
                                     isWatched = isWatched,
                                     onClick = { onAnalyzeIpo(issue.companyName, issue) },
-                                    onToggleWatchlist = { onToggleWatchlist(issue) }
+                                    onToggleWatchlist = { onToggleWatchlist(issue) },
+                                    onOpenCalculator = { onOpenProfitCalculator(issue) }
                                 )
                             }
                         }
@@ -439,7 +479,8 @@ fun IpoHubScreen(
                                     issue = issue,
                                     isWatched = isWatched,
                                     onClick = { onAnalyzeIpo(issue.companyName, issue) },
-                                    onToggleWatchlist = { onToggleWatchlist(issue) }
+                                    onToggleWatchlist = { onToggleWatchlist(issue) },
+                                    onOpenCalculator = { onOpenProfitCalculator(issue) }
                                 )
                             }
                         }
@@ -482,7 +523,8 @@ fun IpoHubScreen(
                                     issue = issue,
                                     isWatched = isWatched,
                                     onClick = { onAnalyzeIpo(issue.companyName, issue) },
-                                    onToggleWatchlist = { onToggleWatchlist(issue) }
+                                    onToggleWatchlist = { onToggleWatchlist(issue) },
+                                    onOpenCalculator = { onOpenProfitCalculator(issue) }
                                 )
                             }
                         }
@@ -500,7 +542,8 @@ private fun IpoIssueCard(
     issue: IpoIssue,
     isWatched: Boolean,
     onClick: () -> Unit,
-    onToggleWatchlist: () -> Unit
+    onToggleWatchlist: () -> Unit,
+    onOpenCalculator: () -> Unit
 ) {
     val extended = ProfitEarnThemeExtras.colors
     Card(
@@ -561,15 +604,27 @@ private fun IpoIssueCard(
                         color = MaterialTheme.colorScheme.onSurfaceVariant
                     )
                 }
-                IconButton(
-                    onClick = onToggleWatchlist,
-                    modifier = Modifier.testTag("ipo_bookmark_${issue.id}")
-                ) {
-                    Icon(
-                        imageVector = if (isWatched) Icons.Rounded.Bookmark else Icons.Rounded.BookmarkBorder,
-                        contentDescription = "Bookmark IPO",
-                        tint = if (isWatched) extended.caution else MaterialTheme.colorScheme.onSurfaceVariant
-                    )
+                Row(verticalAlignment = Alignment.CenterVertically) {
+                    IconButton(
+                        onClick = onOpenCalculator,
+                        modifier = Modifier.testTag("ipo_calc_${issue.id}")
+                    ) {
+                        Icon(
+                            imageVector = Icons.Rounded.Calculate,
+                            contentDescription = "Calculate profit for ${issue.companyName}",
+                            tint = extended.bullish
+                        )
+                    }
+                    IconButton(
+                        onClick = onToggleWatchlist,
+                        modifier = Modifier.testTag("ipo_bookmark_${issue.id}")
+                    ) {
+                        Icon(
+                            imageVector = if (isWatched) Icons.Rounded.Bookmark else Icons.Rounded.BookmarkBorder,
+                            contentDescription = "Bookmark IPO",
+                            tint = if (isWatched) extended.caution else MaterialTheme.colorScheme.onSurfaceVariant
+                        )
+                    }
                 }
             }
 
@@ -831,6 +886,13 @@ fun IpoDeepDiveModal(
                         dataNote = v.financialDataNote
                     )
 
+                    // Peer Comparison Table vs Listed Industry Competitors (P/E, ROE, Debt-to-Equity)
+                    IpoPeerComparisonCard(
+                        ipoName = v.ipoName,
+                        peers = v.peerComparisons,
+                        note = v.peerComparisonNote
+                    )
+
                     // Listing Gain Analysis & Estimator
                     Card(
                         shape = RoundedCornerShape(16.dp),
@@ -869,94 +931,8 @@ fun IpoDeepDiveModal(
                         }
                     }
 
-                    // Long-Term Investment Analysis (3-5+ Years) with Beginner Metric Explainers
-                    Card(
-                        shape = RoundedCornerShape(16.dp),
-                        colors = CardDefaults.cardColors(containerColor = extended.elevatedCard),
-                        border = BorderStroke(1.dp, extended.cardBorder),
-                        modifier = Modifier.fillMaxWidth()
-                    ) {
-                        Column(
-                            modifier = Modifier.padding(14.dp),
-                            verticalArrangement = Arrangement.spacedBy(6.dp)
-                        ) {
-                            Row(
-                                modifier = Modifier.fillMaxWidth(),
-                                horizontalArrangement = Arrangement.SpaceBetween,
-                                verticalAlignment = Alignment.CenterVertically
-                            ) {
-                                Column(modifier = Modifier.weight(1f)) {
-                                    Text(
-                                        text = "Long-Term (3–5+ Years)?",
-                                        style = MaterialTheme.typography.titleMedium,
-                                        color = MaterialTheme.colorScheme.onSurface
-                                    )
-                                    Text(
-                                        text = "Tap any ? icon for a simple beginner explanation",
-                                        style = MaterialTheme.typography.labelSmall,
-                                        color = MaterialTheme.colorScheme.onSurfaceVariant
-                                    )
-                                }
-                                VerdictPill(v.goodForLongTerm)
-                            }
-                            HorizontalDivider(color = extended.cardBorder)
-                            BeginnerScorecardRow(
-                                label = "Revenue & PAT Growth",
-                                value = v.scorecard.revenuePatGrowth,
-                                beginnerExplanation = "Shows how fast the company's total sales (Revenue) and final profit after tax (PAT) are growing each year. Consistent growth in both is a healthy sign."
-                            )
-                            BeginnerScorecardRow(
-                                label = "P/E vs Listed Peers",
-                                value = v.scorecard.peVsPeers,
-                                beginnerExplanation = "Price-to-Earnings (P/E) compares the IPO price to its yearly profit per share. Lower than similar listed companies usually means a fairer price; much higher means it is priced expensively."
-                            )
-                            BeginnerScorecardRow(
-                                label = "ROE / ROCE",
-                                value = v.scorecard.roeRoce,
-                                beginnerExplanation = "Measures how efficiently the company turns invested money into profit. For beginners, numbers consistently above 15% generally signal a strong, well-run business."
-                            )
-                            BeginnerScorecardRow(
-                                label = "Debt-to-Equity",
-                                value = v.scorecard.debtToEquity,
-                                beginnerExplanation = "Compares borrowed loans against the company's own money. Under 0.5x (or debt-free) is safer because less profit goes toward paying interest."
-                            )
-                            BeginnerScorecardRow(
-                                label = "Post-Issue Promoter Holding",
-                                value = v.scorecard.promoterHoldingPostIssue,
-                                beginnerExplanation = "The percentage of the company founders still own after the IPO. High promoter ownership (often 50%+) means founders still have strong skin in the game."
-                            )
-                            BeginnerScorecardRow(
-                                label = "Business Moat",
-                                value = v.scorecard.businessMoat,
-                                beginnerExplanation = "The company's unique competitive advantage—such as brand loyalty, scale, or patents—that makes it hard for rivals to steal its customers."
-                            )
-
-                            if (v.scorecard.drhpRisks.isNotEmpty()) {
-                                Spacer(Modifier.height(2.dp))
-                                Row(verticalAlignment = Alignment.CenterVertically) {
-                                    Icon(
-                                        Icons.Rounded.WarningAmber,
-                                        contentDescription = "DRHP Risk Factors",
-                                        tint = extended.caution,
-                                        modifier = Modifier.size(16.dp)
-                                    )
-                                    Spacer(Modifier.width(6.dp))
-                                    Text(
-                                        text = "Key DRHP / RHP Risk Factors",
-                                        style = MaterialTheme.typography.titleSmall,
-                                        color = extended.caution
-                                    )
-                                }
-                                v.scorecard.drhpRisks.forEach { risk ->
-                                    Text(
-                                        text = "• $risk",
-                                        style = MaterialTheme.typography.bodySmall,
-                                        color = MaterialTheme.colorScheme.onSurfaceVariant
-                                    )
-                                }
-                            }
-                        }
-                    }
+                    // Beginner-Friendly Long-Term (3-5+ Years) Guide & Zero-Jargon Health Checks
+                    LongTermBeginnerGuideCard(verdict = v)
 
                     // Citations
                     if (v.citations.isNotEmpty()) {

@@ -56,10 +56,13 @@ import androidx.compose.ui.text.style.TextAlign
 import androidx.compose.ui.unit.dp
 import androidx.credentials.CredentialManager
 import com.example.R
+import com.example.ui.components.ThemeModeToggleSwitch
 import com.example.ui.theme.ProfitEarnThemeExtras
 
 @Composable
 fun AuthScreen(
+    isDarkTheme: Boolean = true,
+    onToggleTheme: () -> Unit = {},
     onAuthSuccess: () -> Unit
 ) {
     val context = LocalContext.current
@@ -101,8 +104,25 @@ fun AuthScreen(
                 .verticalScroll(rememberScrollState())
                 .padding(horizontal = 20.dp, vertical = 20.dp),
             horizontalAlignment = Alignment.CenterHorizontally,
-            verticalArrangement = Arrangement.spacedBy(18.dp)
+            verticalArrangement = Arrangement.spacedBy(16.dp)
         ) {
+            // Compact Top Mode Header
+            Row(
+                modifier = Modifier.fillMaxWidth(),
+                horizontalArrangement = Arrangement.SpaceBetween,
+                verticalAlignment = Alignment.CenterVertically
+            ) {
+                Text(
+                    text = if (isDarkTheme) "Obsidian Dark Desk" else "Alabaster Light Desk",
+                    style = MaterialTheme.typography.labelMedium,
+                    color = MaterialTheme.colorScheme.onSurfaceVariant
+                )
+                ThemeModeToggleSwitch(
+                    isDarkTheme = isDarkTheme,
+                    onToggle = onToggleTheme
+                )
+            }
+
             // Hero Banner Card
             Box(
                 modifier = Modifier

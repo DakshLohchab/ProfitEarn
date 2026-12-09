@@ -142,6 +142,15 @@ data class FinancialHealthTag(
     val explanation: String
 )
 
+data class IpoPeerMetricRow(
+    val companyName: String,
+    val ticker: String = "",
+    val isIpoSubject: Boolean = false,
+    val peRatio: Double? = null,
+    val roePercent: Double? = null,
+    val debtToEquity: Double? = null
+)
+
 data class IpoDeepDiveVerdict(
     val ipoName: String,
     val liveStatusLabel: String = "",
@@ -158,11 +167,14 @@ data class IpoDeepDiveVerdict(
     val quarterlyFinancials: List<IpoFinancialPeriod> = emptyList(),
     val financialUnitLabel: String = "₹ Crores",
     val financialDataNote: String = "",
+    val peerComparisons: List<IpoPeerMetricRow> = emptyList(),
+    val peerComparisonNote: String = "",
     val goodForListingGain: String, // Yes, No, Moderate
     val projectedListingPriceRange: String,
     val expectedGainPercentRange: String,
     val gmpAndMomentumNote: String,
     val goodForLongTerm: String, // Yes, No, Wait for Dip
+    val longTermSimpleVerdictSummary: String = "",
     val scorecard: FundamentalScorecard,
     val citations: List<NewsCitation>,
     val modelUsed: String,
@@ -279,8 +291,56 @@ data class FallingStocksSnapshot(
     val updatedAtMs: Long = System.currentTimeMillis()
 )
 
+enum class DividendFilter(val label: String) {
+    ALL("All Upcoming"),
+    THIS_WEEK("Next 7 Days"),
+    HIGH_YIELD("High Yield 3%+"),
+    INTERIM("Interim"),
+    FINAL("Final")
+}
+
+enum class DividendSortMode(val label: String) {
+    SOONEST_EX_DATE("Soonest Ex-Date"),
+    HIGHEST_YIELD("Highest Yield")
+}
+
+data class DividendStockItem(
+    val id: String,
+    val symbol: String,
+    val companyName: String,
+    val dividendType: String, // Interim, Final, Special, Dividend
+    val dividendAmountInr: Double,
+    val exDateDisplay: String,
+    val exDateIso: String,
+    val recordDateDisplay: String = "TBA",
+    val daysUntilExDate: Int,
+    val currentPriceInr: Double = 0.0,
+    val priceChangePercent: Double = 0.0,
+    val payoutYieldPercent: Double = 0.0, // This single payout / LTP
+    val expectedAnnualYieldPercent: Double = 0.0, // Trailing 12M (or annualized) / LTP
+    val trailing12mDividendInr: Double = 0.0,
+    val purposeRaw: String = "",
+    val sourceName: String = "NSE India",
+    val sourceUrl: String = "https://www.nseindia.com/companies-listing/corporate-filings-actions"
+) {
+    val displayYieldPercent: Double
+        get() = if (expectedAnnualYieldPercent > 0.0) expectedAnnualYieldPercent else payoutYieldPercent
+
+    val isAnnualizedYield: Boolean
+        get() = expectedAnnualYieldPercent > 0.0 && trailing12mDividendInr > dividendAmountInr * 1.05
+}
+
+data class DividendTrackerSnapshot(
+    val items: List<DividendStockItem>,
+    val newsHeadlines: List<NewsCitation>,
+    val sourcesUsed: List<NewsCitation>,
+    val todayIstDisplay: String,
+    val updatedAtMs: Long = System.currentTimeMillis()
+)
+
 enum class MainTab(val route: String, val label: String) {
     IPO_HUB("ipo_hub", "IPO Hub"),
+    DIVIDENDS("dividends", "Dividends"),
     GLOBAL_BTC("global_btc", "Global & BTC"),
     FALLING_STOCKS("falling_stocks", "Falling"),
     FII_RADAR("fii_radar", "FII Radar")
