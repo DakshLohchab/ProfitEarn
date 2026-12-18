@@ -448,6 +448,14 @@ class FiiDiiLiveFetcher(
 
             if (rows.size < 2) continue
 
+            val headerText = rows.take(2).flatten().joinToString(" ").lowercase()
+            val isTwoColNetLayout = headerText.contains("fii") &&
+                headerText.contains("dii") &&
+                headerText.contains("net") &&
+                !headerText.contains("buy") &&
+                !headerText.contains("sell") &&
+                rows.firstOrNull()?.size == 3
+
             // Detect column layout:
             // Format A (Moneycontrol / 7 columns): Date | FII Buy | FII Sell | FII Net | DII Buy | DII Sell | DII Net
             // Format B (Compact / 3 columns): Date | FII Net | DII Net
@@ -474,11 +482,10 @@ class FiiDiiLiveFetcher(
                     diiBuy = parsedNums[3] ?: 0.0
                     diiSell = parsedNums[4] ?: 0.0
                     diiNet = parsedNums[5]
-                } else if (cells.size == 3 && parsedNums[0] != null && parsedNums[1] != null) {
+                } else if (isTwoColNetLayout && cells.size == 3 && parsedNums[0] != null && parsedNums[1] != null) {
                     fiiNet = parsedNums[0]
                     diiNet = parsedNums[1]
                 } else if (cells.size >= 5) {
-                    // Fallback: look for plausible net values (buy - sell)
                     val nonNulls = parsedNums.filterNotNull()
                     if (nonNulls.size >= 6) {
                         fiiBuy = nonNulls[0]
@@ -487,7 +494,7 @@ class FiiDiiLiveFetcher(
                         diiBuy = nonNulls[3]
                         diiSell = nonNulls[4]
                         diiNet = nonNulls[5]
-                    } else if (nonNulls.size >= 2) {
+                    } else if (isTwoColNetLayout && nonNulls.size >= 2) {
                         fiiNet = nonNulls[0]
                         diiNet = nonNulls[1]
                     }

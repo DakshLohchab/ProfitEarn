@@ -69,6 +69,7 @@ import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import com.example.R
 import com.example.data.calculator.IpoCalculatorInput
+import com.example.data.calculator.IpoPricingMath
 import com.example.data.calculator.IpoProfitCalculatorEngine
 import com.example.data.model.IpoIssue
 import com.example.data.model.IpoStatus
@@ -346,6 +347,81 @@ fun IpoProfitCalculatorSheet(
                         style = MaterialTheme.typography.titleSmall,
                         color = MaterialTheme.colorScheme.onSurface
                     )
+
+                    selectedIpo?.takeIf { it.upperPriceInr > 0.0 }?.let { active ->
+                        val bandMath = remember(active) {
+                            IpoPricingMath.calculateGmpAndListingMath(
+                                lowerPriceInr = active.lowerPriceInr,
+                                upperPriceInr = active.upperPriceInr,
+                                lotSize = active.lotSize,
+                                rawGmpInr = active.gmpInr ?: IpoPricingMath.extractSignedRupeeNumber(active.gmpRupeesText),
+                                rawGmpPct = active.gmpPercentEstimate.takeIf { it != 0.0 },
+                                rawEstListingInr = active.estimatedListingPriceInr
+                            )
+                        }
+                        Surface(
+                            shape = RoundedCornerShape(10.dp),
+                            color = extended.intelligenceContainer.copy(alpha = 0.42f),
+                            border = BorderStroke(1.dp, extended.intelligence.copy(alpha = 0.3f)),
+                            modifier = Modifier
+                                .fillMaxWidth()
+                                .testTag("ipo_calc_band_math_banner")
+                        ) {
+                            Column(
+                                modifier = Modifier.padding(10.dp),
+                                verticalArrangement = Arrangement.spacedBy(6.dp)
+                            ) {
+                                Text(
+                                    text = bandMath.mathFormulaExplanation,
+                                    style = MaterialTheme.typography.labelSmall,
+                                    color = MaterialTheme.colorScheme.onSurface
+                                )
+                                if (bandMath.lowerPriceInr > 0.0 && bandMath.lowerPriceInr < bandMath.upperPriceInr) {
+                                    Row(
+                                        modifier = Modifier.fillMaxWidth(),
+                                        horizontalArrangement = Arrangement.spacedBy(8.dp)
+                                    ) {
+                                        FilterChip(
+                                            selected = kotlin.math.abs(issuePrice - bandMath.lowerPriceInr) < 0.05,
+                                            onClick = {
+                                                issuePriceText = IpoProfitCalculatorEngine.formatEditablePrice(bandMath.lowerPriceInr)
+                                                if (bandMath.gmpInr != null) {
+                                                    expectedListingText = IpoProfitCalculatorEngine.formatEditablePrice(
+                                                        (bandMath.lowerPriceInr + bandMath.gmpInr).coerceAtLeast(0.0)
+                                                    )
+                                                }
+                                            },
+                                            label = {
+                                                Text(
+                                                    "Floor ${IpoPricingMath.formatBandPrice(bandMath.lowerPriceInr)}",
+                                                    style = MaterialTheme.typography.labelSmall
+                                                )
+                                            },
+                                            modifier = Modifier.testTag("ipo_calc_floor_band_chip")
+                                        )
+                                        FilterChip(
+                                            selected = kotlin.math.abs(issuePrice - bandMath.upperPriceInr) < 0.05,
+                                            onClick = {
+                                                issuePriceText = IpoProfitCalculatorEngine.formatEditablePrice(bandMath.upperPriceInr)
+                                                if (bandMath.gmpInr != null) {
+                                                    expectedListingText = IpoProfitCalculatorEngine.formatEditablePrice(
+                                                        (bandMath.upperPriceInr + bandMath.gmpInr).coerceAtLeast(0.0)
+                                                    )
+                                                }
+                                            },
+                                            label = {
+                                                Text(
+                                                    "Cap ${IpoPricingMath.formatBandPrice(bandMath.upperPriceInr)}",
+                                                    style = MaterialTheme.typography.labelSmall
+                                                )
+                                            },
+                                            modifier = Modifier.testTag("ipo_calc_cap_band_chip")
+                                        )
+                                    }
+                                }
+                            }
+                        }
+                    }
 
                     // Row 1: Issue Price & Lot Size
                     Row(

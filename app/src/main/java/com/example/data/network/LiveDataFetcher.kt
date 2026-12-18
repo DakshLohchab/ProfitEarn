@@ -2,6 +2,7 @@ package com.example.data.network
 
 import android.util.Log
 import android.util.Xml
+import com.example.data.calculator.IpoPricingMath
 import com.example.data.model.BitcoinMetrics
 import com.example.data.model.BitcoinNewsItem
 import com.example.data.model.NewsCitation
@@ -52,13 +53,18 @@ data class InvestorGainIpoRecord(
     val detailUrl: String = "",
     val gmpUrl: String = "",
     val sourceName: String = "InvestorGain",
-    val sourceUrl: String = "https://www.investorgain.com/report/live-ipo-gmp/331/"
+    val sourceUrl: String = "https://www.investorgain.com/report/live-ipo-gmp/331/",
+    val lowerPriceInr: Double = 0.0,
+    val gmpInr: Double? = null,
+    val estListingInr: Double? = null
 )
 
 data class InvestorGainDetailSnapshot(
     val ipoName: String,
     val detailUrl: String,
     val priceBand: String = "",
+    val lowerPriceInr: Double = 0.0,
+    val upperPriceInr: Double = 0.0,
     val lotSize: Int = 0,
     val issueSize: String = "",
     val freshVsOfs: String = "",
@@ -66,6 +72,7 @@ data class InvestorGainDetailSnapshot(
     val niiSub: String = "",
     val retailSub: String = "",
     val totalSub: String = "",
+    val gmpInr: Double? = null,
     val yearlyFinancials: List<com.example.data.model.IpoFinancialPeriod> = emptyList(),
     val quarterlyFinancials: List<com.example.data.model.IpoFinancialPeriod> = emptyList(),
     val peerComparisons: List<com.example.data.model.IpoPeerMetricRow> = emptyList(),
@@ -151,7 +158,11 @@ class LiveDataFetcher(
             }
         }
 
-        fun parseFlexibleIndianDateToIso(raw: String, referenceYear: Int = currentIstYear()): String? {
+        fun parseFlexibleIndianDateToIso(
+            raw: String,
+            referenceYear: Int = currentIstYear(),
+            rawStatusHint: String = ""
+        ): String? {
             val cleaned = raw.trim()
                 .replace(Regex("(\\d)(st|nd|rd|th)\\b", RegexOption.IGNORE_CASE), "$1")
                 .replace(",", " ")
@@ -167,11 +178,15 @@ class LiveDataFetcher(
             // Normalize hyphens between day/month/year into spaces for uniform parsing: e.g. "08-Dec-2026" or "8-Dec"
             val spaceNorm = cleaned.replace("-", " ").replace("/", " ").replace(Regex("\\s+"), " ").trim()
 
-            val withYearFormats = listOf(
-                "d MMM yyyy", "dd MMM yyyy", "MMM d yyyy", "MMM dd yyyy",
-                "d MMMM yyyy", "MMMM d yyyy", "dd MM yyyy", "d M yyyy",
-                "d MMM yy", "dd MMM yy", "MMM d yy"
-            )
+            val hasFourDigitYear = Regex("""\b(19|20)\d{2}\b""").containsMatchIn(spaceNorm)
+            val withYearFormats = if (hasFourDigitYear) {
+                listOf(
+                    "d MMM yyyy", "dd MMM yyyy", "MMM d yyyy", "MMM dd yyyy",
+                    "d MMMM yyyy", "MMMM d yyyy", "dd MM yyyy", "d M yyyy"
+                )
+            } else {
+                listOf("d MMM yy", "dd MMM yy", "MMM d yy")
+            }
             for (pattern in withYearFormats) {
                 try {
                     val sdf = SimpleDateFormat(pattern, Locale.US).apply {
@@ -180,6 +195,8 @@ class LiveDataFetcher(
                     }
                     val date = sdf.parse(spaceNorm)
                     if (date != null) {
+                        val cal = Calendar.getInstance(IST_TZ).apply { time = date }
+                        if (cal.get(Calendar.YEAR) < 2000) continue
                         val out = SimpleDateFormat("yyyy-MM-dd", Locale.US).apply { timeZone = IST_TZ }
                         return out.format(date)
                     }
@@ -191,6 +208,8 @@ class LiveDataFetcher(
             // Patterns without explicit year: e.g. "8-Dec", "08 Dec", "Dec 8"
             val noYearFormats = listOf("d MMM", "dd MMM", "MMM d", "MMM dd", "d MMMM", "MMMM d")
             val currentMonth = currentIstMonth()
+            val statusUpper = rawStatusHint.trim().uppercase(Locale.US)
+            val isPastOrListedStatus = statusUpper.contains("LISTED") || statusUpper.contains("CLOSE")
             for (pattern in noYearFormats) {
                 try {
                     val sdf = SimpleDateFormat("$pattern yyyy", Locale.US).apply {
@@ -202,7 +221,7 @@ class LiveDataFetcher(
                         val cal = Calendar.getInstance(IST_TZ).apply { time = date }
                         val parsedMonth = cal.get(Calendar.MONTH) + 1
                         // Handle Dec -> Jan and Jan -> Dec year boundary cleanly
-                        if (currentMonth == 12 && parsedMonth <= 2) {
+                        if (currentMonth == 12 && parsedMonth <= 2 && !isPastOrListedStatus) {
                             cal.add(Calendar.YEAR, 1)
                         } else if (currentMonth == 1 && parsedMonth >= 11) {
                             cal.add(Calendar.YEAR, -1)
@@ -712,6 +731,8 @@ class LiveDataFetcher(
 
         val rawStatusField = cleanHtml(firstNonBlankField(obj, listOf("~Str_Status", "Status", "~status")))
         val combinedStatusHint = "$rawStatusField $badgeHint".trim()
+        val normalizedStatus = mapInvestorGainStatus(combinedStatusHint)
+        val dateStatusHint = normalizedStatus.ifBlank { combinedStatusHint }
 
         val openDispRaw = cleanHtml(firstNonBlankField(obj, listOf("Open", "Open Date")))
         val closeDispRaw = cleanHtml(firstNonBlankField(obj, listOf("Close", "Close Date")))
@@ -721,29 +742,28 @@ class LiveDataFetcher(
         val closeIsoRaw = firstNonBlankField(obj, listOf("~Srt_Close", "~Close_Date", "Close_ISO"))
         val listIsoRaw = firstNonBlankField(obj, listOf("~Str_Listing", "~Srt_Listing", "Listing_ISO"))
 
-        val openIso = parseFlexibleIndianDateToIso(openIsoRaw, refYear)
-            ?: parseFlexibleIndianDateToIso(openDispRaw, refYear)
+        val openIso = parseFlexibleIndianDateToIso(openIsoRaw, refYear, dateStatusHint)
+            ?: parseFlexibleIndianDateToIso(openDispRaw, refYear, dateStatusHint)
             ?: ""
-        val closeIso = parseFlexibleIndianDateToIso(closeIsoRaw, refYear)
-            ?: parseFlexibleIndianDateToIso(closeDispRaw, refYear)
+        val closeIso = parseFlexibleIndianDateToIso(closeIsoRaw, refYear, dateStatusHint)
+            ?: parseFlexibleIndianDateToIso(closeDispRaw, refYear, dateStatusHint)
             ?: ""
-        val listingIso = parseFlexibleIndianDateToIso(listIsoRaw, refYear)
-            ?: parseFlexibleIndianDateToIso(listDispRaw, refYear)
+        val listingIso = parseFlexibleIndianDateToIso(listIsoRaw, refYear, dateStatusHint)
+            ?: parseFlexibleIndianDateToIso(listDispRaw, refYear, dateStatusHint)
             ?: ""
 
-        val priceRaw = cleanHtml(firstNonBlankField(obj, listOf("Price", "Price Band", "Issue Price")))
-        val upperPrice = extractLastNumber(priceRaw) ?: 0.0
-        val priceBandDisplay = when {
-            priceRaw.isBlank() || priceRaw == "--" || priceRaw == "0" -> "TBA"
-            priceRaw.contains("₹") -> priceRaw
-            else -> "₹$priceRaw"
-        }
+        val priceRaw = cleanHtml(
+            firstNonBlankField(
+                obj,
+                listOf("Price", "Price Band", "Issue Price", "Cut-off Price", "Cap Price", "~ipo_price", "~price_band", "Price(₹)")
+            )
+        )
+        val minPriceHint = extractFirstSignedNumber(firstNonBlankField(obj, listOf("~min_price", "Floor Price", "Min Price")))
+        val maxPriceHint = extractFirstSignedNumber(firstNonBlankField(obj, listOf("~max_price", "Cap Price", "Max Price", "~ipo_price")))
+        val parsedBand = IpoPricingMath.parsePriceBand(priceRaw, minHint = minPriceHint, maxHint = maxPriceHint)
 
-        val lotRaw = cleanHtml(firstNonBlankField(obj, listOf("Lot", "Lot Size")))
+        val lotRaw = cleanHtml(firstNonBlankField(obj, listOf("Lot", "Lot Size", "~lot_size")))
         val lotSize = Regex("(\\d+)").find(lotRaw.replace(",", ""))?.groupValues?.get(1)?.toIntOrNull() ?: 0
-        val minRetail = if (upperPrice > 0.0 && lotSize > 0) {
-            String.format(Locale.US, "₹%,.0f", upperPrice * lotSize)
-        } else "TBA"
 
         val issueSizeRaw = cleanHtml(firstNonBlankField(obj, listOf("IPO Size", "Issue Size", "Size")))
         val issueSizeText = when {
@@ -752,24 +772,21 @@ class LiveDataFetcher(
             else -> "₹$issueSizeRaw Cr"
         }
 
-        val gmpRaw = cleanHtml(firstNonBlankField(obj, listOf("GMP", "GMP(₹)", "Latest GMP")))
-        val estListingRaw = cleanHtml(firstNonBlankField(obj, listOf("Est Listing", "Est. Listing", "Expected Listing")))
-        val pctRegex = Regex("\\(([+-]?\\d+(?:\\.\\d+)?)%\\)|([+-]?\\d+(?:\\.\\d+)?)%")
-        val gmpPct = pctRegex.find(estListingRaw)?.let { m ->
-            (m.groupValues[1].ifBlank { m.groupValues[2] }).toDoubleOrNull()
-        } ?: pctRegex.find(gmpRaw)?.let { m ->
-            (m.groupValues[1].ifBlank { m.groupValues[2] }).toDoubleOrNull()
-        } ?: run {
-            val gmpRs = extractFirstSignedNumber(gmpRaw)
-            if (gmpRs != null && upperPrice > 0.0) (gmpRs / upperPrice) * 100.0 else 0.0
-        }
+        val gmpRaw = cleanHtml(firstNonBlankField(obj, listOf("GMP", "GMP(₹)", "Latest GMP", "~gmp", "~gmp_price")))
+        val estListingRaw = cleanHtml(firstNonBlankField(obj, listOf("Est Listing", "Est. Listing", "Expected Listing", "~est_listing")))
+        val rawGmpInr = IpoPricingMath.extractSignedRupeeNumber(gmpRaw)
+        val rawPct = IpoPricingMath.extractPercentNumber(estListingRaw)
+            ?: IpoPricingMath.extractPercentNumber(gmpRaw)
+        val rawEstInr = IpoPricingMath.extractSignedRupeeNumber(estListingRaw)?.takeIf { it > 0.0 }
 
-        val gmpDisplay = when {
-            gmpRaw.isBlank() || gmpRaw == "--" -> "Awaiting GMP"
-            gmpRaw.contains("%") -> gmpRaw
-            gmpPct != 0.0 -> String.format(Locale.US, "%s (%+.1f%%)", gmpRaw, gmpPct)
-            else -> gmpRaw
-        }
+        val math = IpoPricingMath.calculateGmpAndListingMath(
+            lowerPriceInr = parsedBand.lowerPriceInr,
+            upperPriceInr = parsedBand.upperPriceInr,
+            lotSize = lotSize,
+            rawGmpInr = rawGmpInr,
+            rawGmpPct = rawPct,
+            rawEstListingInr = rawEstInr
+        )
 
         val subInline = cleanHtml(firstNonBlankField(obj, listOf("Sub", "~Sub", "Subscription")))
         val mergedSubs = subMap[normalizeCompanyKey(companyName)]
@@ -792,7 +809,6 @@ class LiveDataFetcher(
         }
         val detailUrl = gmpUrl.replace("/gmp/", "/ipo/")
 
-        val normalizedStatus = mapInvestorGainStatus(combinedStatusHint)
         val fireRating = cleanHtml(firstNonBlankField(obj, listOf("Fire Rating", "Rating")))
 
         val slugId = "ig_${idVal.ifBlank { normalizeCompanyKey(companyName) }.take(32)}"
@@ -807,14 +823,14 @@ class LiveDataFetcher(
             openDateIso = openIso,
             closeDateIso = closeIso,
             listingDateIso = listingIso,
-            priceBandText = priceBandDisplay,
-            upperPriceInr = upperPrice,
+            priceBandText = math.priceBandDisplay,
+            upperPriceInr = math.upperPriceInr,
             lotSize = lotSize,
-            minRetailInr = minRetail,
+            minRetailInr = math.minRetailDisplay,
             issueSizeText = issueSizeText,
-            gmpText = gmpDisplay,
-            gmpPercent = gmpPct,
-            estListingText = estListingRaw,
+            gmpText = math.gmpDisplay,
+            gmpPercent = math.gmpPercent ?: 0.0,
+            estListingText = math.estListingDisplay,
             subTotalText = totalSub,
             qibSub = qibSub,
             niiSub = niiSub,
@@ -823,7 +839,10 @@ class LiveDataFetcher(
             detailUrl = detailUrl,
             gmpUrl = gmpUrl,
             sourceName = "InvestorGain Live",
-            sourceUrl = gmpUrl
+            sourceUrl = gmpUrl,
+            lowerPriceInr = math.lowerPriceInr,
+            gmpInr = math.gmpInr,
+            estListingInr = math.estListingUpperInr
         )
     }
 
@@ -877,7 +896,7 @@ class LiveDataFetcher(
                             h.contains("name") || h == "ipo" || h.contains("company") -> nameIdx = idx
                             h.contains("est") && h.contains("list") -> estIdx = idx
                             h.contains("gmp") -> gmpIdx = idx
-                            h.contains("price") -> priceIdx = idx
+                            h.contains("price") || h.contains("band") -> priceIdx = idx
                             h.contains("open") -> openIdx = idx
                             h.contains("close") -> closeIdx = idx
                             h.contains("list") -> listIdx = idx
@@ -908,14 +927,27 @@ class LiveDataFetcher(
                         val sizeRaw = if (sizeIdx in cleanCells.indices) cleanCells[sizeIdx] else "TBA"
                         val lotRaw = if (lotIdx in cleanCells.indices) cleanCells[lotIdx] else ""
 
-                        val openIso = parseFlexibleIndianDateToIso(openRaw, refYear).orEmpty()
-                        val closeIso = parseFlexibleIndianDateToIso(closeRaw, refYear).orEmpty()
-                        val listIso = parseFlexibleIndianDateToIso(listRaw, refYear).orEmpty()
+                        val normalizedStatus = mapInvestorGainStatus(badgeHint)
+                        val dateStatusHint = normalizedStatus.ifBlank { badgeHint }
+                        val openIso = parseFlexibleIndianDateToIso(openRaw, refYear, dateStatusHint).orEmpty()
+                        val closeIso = parseFlexibleIndianDateToIso(closeRaw, refYear, dateStatusHint).orEmpty()
+                        val listIso = parseFlexibleIndianDateToIso(listRaw, refYear, dateStatusHint).orEmpty()
 
-                        val upperPrice = extractLastNumber(priceRaw) ?: 0.0
+                        val parsedBand = IpoPricingMath.parsePriceBand(priceRaw)
                         val lotSize = Regex("(\\d+)").find(lotRaw.replace(",", ""))?.groupValues?.get(1)?.toIntOrNull() ?: 0
-                        val pctMatch = Regex("([+-]?\\d+(?:\\.\\d+)?)%").find("$estRaw $gmpRaw")
-                        val gmpPct = pctMatch?.groupValues?.get(1)?.toDoubleOrNull() ?: 0.0
+                        val rawGmpInr = IpoPricingMath.extractSignedRupeeNumber(gmpRaw)
+                        val rawPct = IpoPricingMath.extractPercentNumber(estRaw)
+                            ?: IpoPricingMath.extractPercentNumber(gmpRaw)
+                        val rawEstInr = IpoPricingMath.extractSignedRupeeNumber(estRaw)?.takeIf { it > 0.0 }
+                        val math = IpoPricingMath.calculateGmpAndListingMath(
+                            lowerPriceInr = parsedBand.lowerPriceInr,
+                            upperPriceInr = parsedBand.upperPriceInr,
+                            lotSize = lotSize,
+                            rawGmpInr = rawGmpInr,
+                            rawGmpPct = rawPct,
+                            rawEstListingInr = rawEstInr
+                        )
+
                         val fullHref = when {
                             href.startsWith("http") -> href
                             href.startsWith("/") && url.contains("investorgain") -> "https://www.investorgain.com$href"
@@ -928,26 +960,29 @@ class LiveDataFetcher(
                                 id = "ig_html_${rIdx}_${normalizeCompanyKey(companyName).take(24)}",
                                 companyName = companyName,
                                 boardType = boardType,
-                                rawStatus = mapInvestorGainStatus(badgeHint),
+                                rawStatus = normalizedStatus,
                                 openDateDisplay = openRaw.ifBlank { openIso.ifBlank { "Dates TBA" } },
                                 closeDateDisplay = closeRaw.ifBlank { closeIso.ifBlank { "Dates TBA" } },
                                 listingDateDisplay = listRaw.ifBlank { listIso },
                                 openDateIso = openIso,
                                 closeDateIso = closeIso,
                                 listingDateIso = listIso,
-                                priceBandText = if (priceRaw.isBlank()) "TBA" else if (priceRaw.contains("₹")) priceRaw else "₹$priceRaw",
-                                upperPriceInr = upperPrice,
+                                priceBandText = math.priceBandDisplay,
+                                upperPriceInr = math.upperPriceInr,
                                 lotSize = lotSize,
-                                minRetailInr = if (upperPrice > 0.0 && lotSize > 0) String.format(Locale.US, "₹%,.0f", upperPrice * lotSize) else "TBA",
+                                minRetailInr = math.minRetailDisplay,
                                 issueSizeText = sizeRaw.ifBlank { "TBA" },
-                                gmpText = gmpRaw.ifBlank { "Awaiting GMP" },
-                                gmpPercent = gmpPct,
-                                estListingText = estRaw,
+                                gmpText = math.gmpDisplay,
+                                gmpPercent = math.gmpPercent ?: 0.0,
+                                estListingText = math.estListingDisplay,
                                 subTotalText = subRaw.ifBlank { "TBA" },
                                 detailUrl = fullHref.replace("/gmp/", "/ipo/"),
                                 gmpUrl = fullHref,
                                 sourceName = sourceName,
-                                sourceUrl = fullHref
+                                sourceUrl = fullHref,
+                                lowerPriceInr = math.lowerPriceInr,
+                                gmpInr = math.gmpInr,
+                                estListingInr = math.estListingUpperInr
                             )
                         )
                     }
@@ -967,7 +1002,8 @@ class LiveDataFetcher(
      */
     suspend fun fetchInvestorGainIpoDetails(
         ipoName: String,
-        detailUrl: String
+        detailUrl: String,
+        fallbackUpperPriceInr: Double = 0.0
     ): InvestorGainDetailSnapshot? = coroutineScope {
         if (detailUrl.isBlank() || !detailUrl.contains("investorgain.com", ignoreCase = true)) {
             return@coroutineScope null
@@ -1037,15 +1073,27 @@ class LiveDataFetcher(
             .maxByOrNull { it.subscriptionHistory.size }
             ?.subscriptionHistory
             .orEmpty()
-        val mergedGmpTrend = parsedPages
+        val rawGmpTrend = parsedPages
             .maxByOrNull { it.gmpDailyTrend.size }
             ?.gmpDailyTrend
             .orEmpty()
 
+        val mergedRawBandText = parsedPages.firstNotNullOfOrNull { it.priceBand.takeIf { s -> s.isNotBlank() && s != "TBA" } }.orEmpty()
+        val bestBand = parsedPages.firstOrNull { it.upperPriceInr > 0.0 }?.let {
+            IpoPricingMath.parsePriceBand(it.priceBand, minHint = it.lowerPriceInr, maxHint = it.upperPriceInr)
+        } ?: IpoPricingMath.parsePriceBand(mergedRawBandText)
+
+        val resolvedUpper = bestBand.upperPriceInr.takeIf { it > 0.0 } ?: fallbackUpperPriceInr
+        val resolvedLower = bestBand.lowerPriceInr.takeIf { it > 0.0 } ?: resolvedUpper
+        val mergedBandDisplay = if (bestBand.isUsable) bestBand.displayBand else mergedRawBandText
+        val mergedGmpTrend = IpoPricingMath.backfillGmpTrendPoints(rawGmpTrend, resolvedUpper)
+
         InvestorGainDetailSnapshot(
             ipoName = ipoName,
             detailUrl = primary.detailUrl,
-            priceBand = parsedPages.firstNotNullOfOrNull { it.priceBand.takeIf { s -> s.isNotBlank() } }.orEmpty(),
+            priceBand = mergedBandDisplay,
+            lowerPriceInr = resolvedLower,
+            upperPriceInr = resolvedUpper,
             lotSize = parsedPages.firstNotNullOfOrNull { it.lotSize.takeIf { n -> n > 0 } } ?: 0,
             issueSize = parsedPages.firstNotNullOfOrNull { it.issueSize.takeIf { s -> s.isNotBlank() } }.orEmpty(),
             freshVsOfs = parsedPages.firstNotNullOfOrNull { it.freshVsOfs.takeIf { s -> s.isNotBlank() } }.orEmpty(),
@@ -1053,6 +1101,7 @@ class LiveDataFetcher(
             niiSub = parsedPages.firstNotNullOfOrNull { it.niiSub.takeIf { s -> s.isNotBlank() } }.orEmpty(),
             retailSub = parsedPages.firstNotNullOfOrNull { it.retailSub.takeIf { s -> s.isNotBlank() } }.orEmpty(),
             totalSub = parsedPages.firstNotNullOfOrNull { it.totalSub.takeIf { s -> s.isNotBlank() } }.orEmpty(),
+            gmpInr = parsedPages.firstNotNullOfOrNull { it.gmpInr } ?: mergedGmpTrend.lastOrNull()?.gmpInr,
             yearlyFinancials = mergedYearly,
             quarterlyFinancials = mergedQuarterly,
             peerComparisons = mergedPeers,
@@ -1088,6 +1137,8 @@ class LiveDataFetcher(
         val keyFacts = mutableListOf<String>()
         val financialNotes = mutableListOf<String>()
         var priceBand = ""
+        var floorPriceHint: Double? = null
+        var capPriceHint: Double? = null
         var lotSize = 0
         var issueSize = ""
         var freshVsOfs = ""
@@ -1095,6 +1146,7 @@ class LiveDataFetcher(
         var niiSub = ""
         var retailSub = ""
         var totalSub = ""
+        var detailGmpInr: Double? = null
         var ipoPeRatio: Double? = null
         var ipoRoePercent: Double? = null
         var ipoDebtToEquity: Double? = null
@@ -1210,7 +1262,9 @@ class LiveDataFetcher(
             ) {
                 val headers = rows.first().map { it.lowercase() }
                 val dateIdx = headers.indexOfFirst { it.contains("date") }.coerceAtLeast(0)
-                val ipoPriceIdx = headers.indexOfFirst { it.contains("ipo price") || it == "price" }
+                val ipoPriceIdx = headers.indexOfFirst {
+                    it.contains("ipo price") || it.contains("cap price") || it.contains("issue price") || it == "price"
+                }
                 val gmpIdx = headers.indexOfFirst { (it == "gmp" || it.contains("gmp(") || it.contains("gmp (") || it.startsWith("gmp")) && !it.contains("date") }
                     .takeIf { it >= 0 } ?: (headers.withIndex().firstOrNull { (i, h) -> h.contains("gmp") && i != dateIdx }?.index ?: -1)
                 val estIdx = headers.indexOfFirst { it.contains("est") && it.contains("list") }
@@ -1222,14 +1276,21 @@ class LiveDataFetcher(
                         val rawDate = r.getOrNull(dateIdx).orEmpty().trim()
                         val rawGmp = r.getOrNull(gmpIdx).orEmpty().trim()
                         if (rawDate.isBlank() || rawGmp.isBlank() || rawGmp == "--") return@forEachIndexed
-                        val gmpVal = extractFirstSignedNumber(rawGmp) ?: return@forEachIndexed
-                        val ipoPrice = ipoPriceIdx.takeIf { it in r.indices }?.let { extractLastNumber(r[it]) }
+                        val gmpVal = IpoPricingMath.extractSignedRupeeNumber(rawGmp) ?: return@forEachIndexed
+                        val ipoPriceCell = ipoPriceIdx.takeIf { it in r.indices }?.let { r[it] }
+                        val ipoPrice = IpoPricingMath.parsePriceBand(ipoPriceCell).upperPriceInr.takeIf { it > 0.0 }
+                        if (ipoPrice != null && capPriceHint == null) {
+                            capPriceHint = ipoPrice
+                        }
                         val estRaw = estIdx.takeIf { it in r.indices }?.let { r[it] }.orEmpty()
-                        val estPrice = extractFirstSignedNumber(estRaw)?.takeIf { it > 0.0 }
-                        val pctMatch = Regex("\\(([+-]?\\d+(?:\\.\\d+)?)%\\)|([+-]?\\d+(?:\\.\\d+)?)%").find("$estRaw $rawGmp")
-                        val parsedPct = pctMatch?.let { m ->
-                            (m.groupValues[1].ifBlank { m.groupValues[2] }).toDoubleOrNull()
-                        } ?: if (ipoPrice != null && ipoPrice > 0.0) (gmpVal / ipoPrice) * 100.0 else null
+                        val estPrice = IpoPricingMath.extractSignedRupeeNumber(estRaw)?.takeIf { it > 0.0 }
+                        val pctVal = IpoPricingMath.extractPercentNumber("$estRaw $rawGmp")
+                        val pointMath = IpoPricingMath.calculateGmpAndListingMath(
+                            upperPriceInr = ipoPrice ?: 0.0,
+                            rawGmpInr = gmpVal,
+                            rawGmpPct = pctVal,
+                            rawEstListingInr = estPrice
+                        )
                         val isoDate = parseFlexibleIndianDateToIso(rawDate, refYear).orEmpty()
                         val shortDate = formatShortDayLabel(rawDate, isoDate)
                         val updLabel = updIdx.takeIf { it in r.indices }?.let { r[it].trim() }.orEmpty()
@@ -1240,8 +1301,8 @@ class LiveDataFetcher(
                                 com.example.data.model.IpoGmpTrendPoint(
                                     dateLabel = shortDate,
                                     gmpInr = gmpVal,
-                                    gmpPercent = parsedPct,
-                                    estimatedListingInr = estPrice ?: if (ipoPrice != null && ipoPrice > 0.0) ipoPrice + gmpVal else null,
+                                    gmpPercent = pointMath.gmpPercent,
+                                    estimatedListingInr = pointMath.estListingUpperInr,
                                     deltaInr = 0.0,
                                     lastUpdatedLabel = updLabel
                                 ),
@@ -1306,8 +1367,25 @@ class LiveDataFetcher(
                         val v = r[1]
                         if (v.isNotBlank() && v.length < 90) {
                             when {
-                                k.contains("price band") -> { priceBand = v; keyFacts.add("Price Band: $v") }
-                                k.contains("lot size") && lotSize == 0 -> {
+                                k.contains("price band") || k.contains("issue price") || k.contains("cut-off price") || k.contains("cut off price") -> {
+                                    if (priceBand.isBlank() || IpoPricingMath.parsePriceBand(v).isUsable) {
+                                        priceBand = v
+                                    }
+                                    keyFacts.add("${r[0]}: $v")
+                                }
+                                k.contains("floor price") -> {
+                                    floorPriceHint = extractFirstSignedNumber(v)
+                                    keyFacts.add("${r[0]}: $v")
+                                }
+                                k.contains("cap price") -> {
+                                    capPriceHint = extractFirstSignedNumber(v)
+                                    keyFacts.add("${r[0]}: $v")
+                                }
+                                (k == "gmp" || k.contains("grey market premium") || k.contains("latest gmp")) && detailGmpInr == null -> {
+                                    detailGmpInr = IpoPricingMath.extractSignedRupeeNumber(v)
+                                    keyFacts.add("${r[0]}: $v")
+                                }
+                                (k.contains("lot size") || k.contains("market lot")) && lotSize == 0 -> {
                                     lotSize = Regex("(\\d+)").find(v.replace(",", ""))?.groupValues?.get(1)?.toIntOrNull() ?: 0
                                     keyFacts.add("Lot Size: $v")
                                 }
@@ -1352,20 +1430,23 @@ class LiveDataFetcher(
             .sortedBy { Regex("(\\d+)").find(it.dayLabel)?.groupValues?.get(1)?.toIntOrNull() ?: 99 }
             .take(6)
 
+        val resolvedBand = IpoPricingMath.parsePriceBand(priceBand, minHint = floorPriceHint, maxHint = capPriceHint).let { parsed ->
+            if (parsed.isUsable) parsed else IpoPricingMath.extractPriceBandFromTexts(keyFacts)
+        }
+
         val orderedGmpRaw = rawGmpPoints
             .distinctBy { it.second.dateLabel }
             .sortedBy { it.first }
             .map { it.second }
             .takeLast(12)
-        val orderedGmpWithDeltas = orderedGmpRaw.mapIndexed { idx, pt ->
-            val delta = if (idx == 0) 0.0 else pt.gmpInr - orderedGmpRaw[idx - 1].gmpInr
-            pt.copy(deltaInr = delta)
-        }
+        val orderedGmpWithDeltas = IpoPricingMath.backfillGmpTrendPoints(orderedGmpRaw, resolvedBand.upperPriceInr)
 
         return InvestorGainDetailSnapshot(
             ipoName = ipoName,
             detailUrl = url,
-            priceBand = priceBand,
+            priceBand = if (resolvedBand.isUsable) resolvedBand.displayBand else priceBand,
+            lowerPriceInr = resolvedBand.lowerPriceInr,
+            upperPriceInr = resolvedBand.upperPriceInr,
             lotSize = lotSize,
             issueSize = issueSize,
             freshVsOfs = freshVsOfs,
@@ -1373,6 +1454,7 @@ class LiveDataFetcher(
             niiSub = niiSub,
             retailSub = retailSub,
             totalSub = totalSub,
+            gmpInr = detailGmpInr ?: orderedGmpWithDeltas.lastOrNull()?.gmpInr,
             yearlyFinancials = orderedYearly,
             quarterlyFinancials = orderedQuarterly,
             peerComparisons = dedupedPeers,
@@ -1389,8 +1471,12 @@ class LiveDataFetcher(
     private fun formatShortDayLabel(rawDate: String, isoDate: String): String {
         if (isoDate.matches(Regex("\\d{4}-\\d{2}-\\d{2}"))) {
             return try {
-                val parsed = SimpleDateFormat("yyyy-MM-dd", Locale.US).parse(isoDate)
-                if (parsed != null) SimpleDateFormat("dd MMM", Locale.US).format(parsed) else rawDate.take(10)
+                val parsed = SimpleDateFormat("yyyy-MM-dd", Locale.US).apply { timeZone = IST_TZ }.parse(isoDate)
+                if (parsed != null) {
+                    SimpleDateFormat("dd MMM", Locale.US).apply { timeZone = IST_TZ }.format(parsed)
+                } else {
+                    rawDate.take(10)
+                }
             } catch (_: Exception) {
                 rawDate.take(10)
             }
@@ -1466,13 +1552,24 @@ class LiveDataFetcher(
             .find(rawCell)?.groupValues?.get(1)?.let { cleanHtml(it) }.orEmpty()
 
         val fullClean = cleanHtml(rawCell)
-        val badgeKeywords = listOf("Closing Today", "Open", "Upcoming", "Listed", "Close", "CT", "O", "U", "L")
+        val fullWordBadges = listOf("Closing Today", "Upcoming", "Listed", "Open", "Close")
+        val shortCodeBadges = listOf("CT", "O", "U", "L")
         var detectedBadge = ""
         val afterAnchor = if (anchorText.isNotBlank()) fullClean.replace(anchorText, "").trim() else ""
-        for (kw in badgeKeywords) {
-            if (afterAnchor.contains(kw, ignoreCase = true) || Regex("\\b$kw\\b").containsMatchIn(fullClean)) {
+        for (kw in fullWordBadges) {
+            val regex = Regex("""\b${Regex.escape(kw)}\b""", RegexOption.IGNORE_CASE)
+            if (regex.containsMatchIn(afterAnchor) || regex.containsMatchIn(fullClean)) {
                 detectedBadge = kw
                 break
+            }
+        }
+        if (detectedBadge.isEmpty() && afterAnchor.isNotBlank()) {
+            for (code in shortCodeBadges) {
+                val regex = Regex("""\b${Regex.escape(code)}\b""")
+                if (regex.containsMatchIn(afterAnchor)) {
+                    detectedBadge = code
+                    break
+                }
             }
         }
 
@@ -1501,7 +1598,11 @@ class LiveDataFetcher(
     }
 
     private fun extractFirstSignedNumber(raw: String): Double? {
-        val clean = raw.replace(",", "")
+        val clean = raw
+            .replace("&#8377;", "₹")
+            .replace(",", "")
+            .replace(Regex("(₹|Rs\\.?|INR)", RegexOption.IGNORE_CASE), "")
+            .replace(Regex("([+-])\\s+(\\d)"), "$1$2")
         return Regex("([+-]?\\d+(?:\\.\\d+)?)").find(clean)?.groupValues?.get(1)?.toDoubleOrNull()
     }
 

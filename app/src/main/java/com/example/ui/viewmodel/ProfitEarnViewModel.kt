@@ -47,6 +47,8 @@ import kotlinx.coroutines.flow.SharingStarted
 import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.asStateFlow
 import kotlinx.coroutines.flow.catch
+import kotlinx.coroutines.flow.distinctUntilChangedBy
+import kotlinx.coroutines.flow.first
 import kotlinx.coroutines.flow.flatMapLatest
 import kotlinx.coroutines.flow.flowOf
 import kotlinx.coroutines.flow.map
@@ -75,7 +77,7 @@ class ProfitEarnViewModel(
         .stateIn(viewModelScope, SharingStarted.WhileSubscribed(STOP_TIMEOUT_MS), true)
 
     val selectedModel: StateFlow<FreeLlmModel> = themePreferences.selectedModelFlow
-        .stateIn(viewModelScope, SharingStarted.WhileSubscribed(STOP_TIMEOUT_MS), FreeLlmModel.GEMINI_SEARCH)
+        .stateIn(viewModelScope, SharingStarted.Eagerly, FreeLlmModel.OPENROUTER_FREE)
 
     private val _activeTab = MutableStateFlow(MainTab.IPO_HUB)
     val activeTab: StateFlow<MainTab> = _activeTab.asStateFlow()
@@ -193,14 +195,24 @@ class ProfitEarnViewModel(
     val snackbarMessage: StateFlow<String?> = _snackbarMessage.asStateFlow()
 
     private var copilotStreamJob: Job? = null
+    private var tickerJob: Job? = null
+    private var ipoFeedJob: Job? = null
+    private var deepDiveJob: Job? = null
+    private var globalJob: Job? = null
+    private var fallingStocksJob: Job? = null
+    private var diagnoseStockJob: Job? = null
+    private var fiiRadarJob: Job? = null
+    private var dividendJob: Job? = null
 
     init {
         ProfitEarnNotificationHelper.ensureChannelsCreated(appContext)
         // Keep WorkManager periodic schedule synced with alert preferences
         viewModelScope.launch {
-            alertPreferences.settingsFlow.collect { settings ->
-                AlertScheduler.syncSchedule(appContext, settings)
-            }
+            alertPreferences.settingsFlow
+                .distinctUntilChangedBy { it.anyAlertsEnabled to it.syncIntervalHours }
+                .collect { settings ->
+                    AlertScheduler.syncSchedule(appContext, settings)
+                }
         }
         // Mirror Cloud Watchlist IPO names to local DataStore for offline/background WorkManager alerts
         viewModelScope.launch {
@@ -214,12 +226,18 @@ class ProfitEarnViewModel(
                 }
             }
         }
-        refreshTickerStrip(forceRefresh = false)
-        loadIpoFeed(forceRefresh = false)
-        loadDividends(forceRefresh = false)
-        loadGlobalAndBitcoin(forceRefresh = false)
-        loadFallingStocks(forceRefresh = false)
-        loadFiiRadar(forceRefresh = false)
+        viewModelScope.launch {
+            var initialModel = themePreferences.selectedModelFlow.first()
+            if (initialModel.usesGeminiSearch && marketRepository.hasOpenRouterKey()) {
+                initialModel = FreeLlmModel.OPENROUTER_FREE
+                themePreferences.setSelectedModel(initialModel)
+            }
+            refreshTickerStrip(forceRefresh = false)
+            loadIpoFeed(forceRefresh = false, modelOverride = initialModel)
+            if (_activeTab.value != MainTab.IPO_HUB) {
+                ensureTabLoaded(_activeTab.value, initialModel)
+            }
+        }
     }
 
     private suspend fun <T> kotlinx.coroutines.flow.FlowCollector<UiState<T>>.emitFirestoreError(
@@ -243,13 +261,40 @@ class ProfitEarnViewModel(
 
     fun selectModel(model: FreeLlmModel) {
         viewModelScope.launch {
-            themePreferences.setSelectedModel(model)
-            showSnackbar("Switched to ${model.shortLabel} ($0 Free)")
+            val effective = marketRepository.resolveEffectiveModel(model)
+            themePreferences.setSelectedModel(effective)
+            val msg = if (model.usesGeminiSearch && effective != model) {
+                "Routed via ${effective.shortLabel} (OpenRouter $0 Fast)"
+            } else {
+                "Switched to ${effective.shortLabel} ($0 Free)"
+            }
+            showSnackbar(msg)
         }
     }
 
     fun selectTab(tab: MainTab) {
         _activeTab.value = tab
+        ensureTabLoaded(tab)
+    }
+
+    private fun ensureTabLoaded(tab: MainTab, modelOverride: FreeLlmModel? = null) {
+        when (tab) {
+            MainTab.IPO_HUB -> if (_ipoFeedState.value is UiState.Loading && ipoFeedJob?.isActive != true) {
+                loadIpoFeed(forceRefresh = false, modelOverride = modelOverride)
+            }
+            MainTab.DIVIDENDS -> if (_dividendState.value is UiState.Loading && dividendJob?.isActive != true) {
+                loadDividends(forceRefresh = false)
+            }
+            MainTab.GLOBAL_BTC -> if (_globalState.value is UiState.Loading && globalJob?.isActive != true) {
+                loadGlobalAndBitcoin(forceRefresh = false, modelOverride = modelOverride)
+            }
+            MainTab.FALLING_STOCKS -> if (_fallingStocksState.value is UiState.Loading && fallingStocksJob?.isActive != true) {
+                loadFallingStocks(forceRefresh = false, modelOverride = modelOverride)
+            }
+            MainTab.FII_RADAR -> if (_fiiRadarState.value is UiState.Loading && fiiRadarJob?.isActive != true) {
+                loadFiiRadar(forceRefresh = false, modelOverride = modelOverride)
+            }
+        }
     }
 
     fun selectIpoStatus(status: IpoStatus) {
@@ -279,7 +324,8 @@ class ProfitEarnViewModel(
     // --- Live Data Loading ---
 
     fun refreshTickerStrip(forceRefresh: Boolean = true) {
-        viewModelScope.launch {
+        tickerJob?.cancel()
+        tickerJob = viewModelScope.launch {
             try {
                 val quotes = marketRepository.getTickerStrip(forceRefresh)
                 if (quotes.isNotEmpty()) _tickerQuotes.value = quotes
@@ -291,11 +337,12 @@ class ProfitEarnViewModel(
         }
     }
 
-    fun loadIpoFeed(forceRefresh: Boolean = false) {
-        viewModelScope.launch {
+    fun loadIpoFeed(forceRefresh: Boolean = false, modelOverride: FreeLlmModel? = null) {
+        ipoFeedJob?.cancel()
+        ipoFeedJob = viewModelScope.launch {
             _ipoFeedState.value = UiState.Loading
             try {
-                val snapshot = marketRepository.getIpoFeed(selectedModel.value, forceRefresh)
+                val snapshot = marketRepository.getIpoFeed(modelOverride ?: selectedModel.value, forceRefresh)
                 _ipoFeedState.value = UiState.Success(snapshot)
                 launch {
                     runCatching { MarketAlertEngine.evaluateLoadedIpoIssues(appContext, snapshot.issues) }
@@ -314,7 +361,8 @@ class ProfitEarnViewModel(
         _deepDiveTargetName.value = cleaned
         _deepDiveIssueContext.value = issue
         _deepDiveState.value = UiState.Loading
-        viewModelScope.launch {
+        deepDiveJob?.cancel()
+        deepDiveJob = viewModelScope.launch {
             try {
                 val verdict = marketRepository.analyzeIpoDeepDive(
                     ipoName = cleaned,
@@ -332,16 +380,18 @@ class ProfitEarnViewModel(
     }
 
     fun closeIpoDeepDive() {
+        deepDiveJob?.cancel()
         _deepDiveTargetName.value = null
         _deepDiveIssueContext.value = null
         _deepDiveState.value = null
     }
 
-    fun loadGlobalAndBitcoin(forceRefresh: Boolean = false) {
-        viewModelScope.launch {
+    fun loadGlobalAndBitcoin(forceRefresh: Boolean = false, modelOverride: FreeLlmModel? = null) {
+        globalJob?.cancel()
+        globalJob = viewModelScope.launch {
             _globalState.value = UiState.Loading
             try {
-                val snapshot = marketRepository.getGlobalAndBitcoinWatch(selectedModel.value, forceRefresh)
+                val snapshot = marketRepository.getGlobalAndBitcoinWatch(modelOverride ?: selectedModel.value, forceRefresh)
                 _globalState.value = UiState.Success(snapshot)
             } catch (e: CancellationException) {
                 throw e
@@ -351,11 +401,12 @@ class ProfitEarnViewModel(
         }
     }
 
-    fun loadFallingStocks(forceRefresh: Boolean = false) {
-        viewModelScope.launch {
+    fun loadFallingStocks(forceRefresh: Boolean = false, modelOverride: FreeLlmModel? = null) {
+        fallingStocksJob?.cancel()
+        fallingStocksJob = viewModelScope.launch {
             _fallingStocksState.value = UiState.Loading
             try {
-                val snapshot = marketRepository.getFallingStocksWatchlist(selectedModel.value, forceRefresh)
+                val snapshot = marketRepository.getFallingStocksWatchlist(modelOverride ?: selectedModel.value, forceRefresh)
                 _fallingStocksState.value = UiState.Success(snapshot)
             } catch (e: CancellationException) {
                 throw e
@@ -369,8 +420,10 @@ class ProfitEarnViewModel(
         val cleaned = query.trim()
         if (cleaned.isBlank()) return
         _activeTab.value = MainTab.FALLING_STOCKS
+        ensureTabLoaded(MainTab.FALLING_STOCKS)
         _diagnosedStockState.value = UiState.Loading
-        viewModelScope.launch {
+        diagnoseStockJob?.cancel()
+        diagnoseStockJob = viewModelScope.launch {
             try {
                 val report = marketRepository.diagnoseSingleStockDrop(cleaned, selectedModel.value)
                 _diagnosedStockState.value = UiState.Success(report)
@@ -383,14 +436,16 @@ class ProfitEarnViewModel(
     }
 
     fun clearDiagnosedStock() {
+        diagnoseStockJob?.cancel()
         _diagnosedStockState.value = null
     }
 
-    fun loadFiiRadar(forceRefresh: Boolean = false) {
-        viewModelScope.launch {
+    fun loadFiiRadar(forceRefresh: Boolean = false, modelOverride: FreeLlmModel? = null) {
+        fiiRadarJob?.cancel()
+        fiiRadarJob = viewModelScope.launch {
             _fiiRadarState.value = UiState.Loading
             try {
-                val snapshot = marketRepository.getFiiDiiRadar(selectedModel.value, forceRefresh)
+                val snapshot = marketRepository.getFiiDiiRadar(modelOverride ?: selectedModel.value, forceRefresh)
                 _fiiRadarState.value = UiState.Success(snapshot)
                 launch {
                     runCatching { MarketAlertEngine.evaluateLoadedFiiSnapshot(appContext, snapshot) }
@@ -404,7 +459,8 @@ class ProfitEarnViewModel(
     }
 
     fun loadDividends(forceRefresh: Boolean = false) {
-        viewModelScope.launch {
+        dividendJob?.cancel()
+        dividendJob = viewModelScope.launch {
             _dividendState.value = UiState.Loading
             try {
                 val snapshot = marketRepository.getDividendTracker(forceRefresh)
@@ -706,7 +762,7 @@ class ProfitEarnViewModel(
         }
 
         (_deepDiveState.value as? UiState.Success)?.data?.let { d ->
-            sb.appendLine("Focused IPO Deep-Dive: ${d.ipoName} [${d.liveStatusLabel}, ${d.issueDatesSummary}] -> Verdict=${d.overallVerdict} (${d.profitEarnScore}/100), Listing=${d.goodForListingGain} (${d.projectedListingPriceRange}, ${d.expectedGainPercentRange}), LongTerm=${d.goodForLongTerm}. Reasoning: ${d.plainEnglishReasoning}")
+            sb.appendLine("Focused IPO Deep-Dive: ${d.ipoName} [${d.liveStatusLabel}, ${d.issueDatesSummary}] -> Verdict=${d.overallVerdict} (${d.profitEarnScore}/100), Listing=${d.goodForListingGain} (${d.projectedListingPriceRange}, ${d.expectedGainPercentRange}), LongTerm=${d.goodForLongTerm}. Reasoning: ${d.plainEnglishReasoning.take(220)}")
         }
 
         (_globalState.value as? UiState.Success)?.data?.let { g ->
@@ -759,7 +815,13 @@ class ProfitEarnViewModel(
             _isCopilotStreaming.value = true
             _streamingAssistantText.value = ""
 
-            val model = selectedModel.value
+            val model = marketRepository.resolveEffectiveModel(selectedModel.value)
+            val usesGeminiSearch = model.usesGeminiSearch || !marketRepository.hasOpenRouterKey()
+            val copilotModelLabel = if (usesGeminiSearch) {
+                "${model.modelId} (Google Search)"
+            } else {
+                model.modelId
+            }
             val ctxLabel = currentContextLabel()
 
             // Ensure a Firestore thread exists
@@ -768,7 +830,7 @@ class ProfitEarnViewModel(
                 val created = userDataRepository.createCopilotThread(
                     title = cleaned.take(64),
                     contextLabel = ctxLabel,
-                    modelUsed = model.modelId
+                    modelUsed = copilotModelLabel
                 )
                 threadId = created.getOrNull()
                 if (threadId != null) {
@@ -783,7 +845,7 @@ class ProfitEarnViewModel(
                     role = "user",
                     content = cleaned,
                     workflowType = workflowType,
-                    modelUsed = model.modelId
+                    modelUsed = copilotModelLabel
                 )
             }
 
@@ -835,11 +897,6 @@ class ProfitEarnViewModel(
                 }
 
                 if (finalReply.isNotBlank() && threadId != null) {
-                    val copilotModelLabel = if (isOpenRouterConfigured) {
-                        if (model.usesGeminiSearch) FreeLlmModel.OPENROUTER_FREE.modelId else model.modelId
-                    } else {
-                        "${model.modelId} (Google Search)"
-                    }
                     userDataRepository.appendCopilotMessage(
                         threadId = threadId,
                         role = "assistant",

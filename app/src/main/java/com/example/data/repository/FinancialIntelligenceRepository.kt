@@ -1,5 +1,7 @@
 package com.example.data.repository
 
+import com.example.data.calculator.GmpListingMathResult
+import com.example.data.calculator.IpoPricingMath
 import com.example.data.model.BitcoinMetrics
 import com.example.data.model.BitcoinNewsItem
 import com.example.data.model.DividendTrackerSnapshot
@@ -35,12 +37,17 @@ import com.example.data.network.InvestorGainIpoRecord
 import com.example.data.network.LiveDataFetcher
 import com.example.data.network.OpenRouterChatMessage
 import com.example.data.network.OpenRouterClient
+import android.util.Log
 import com.example.data.network.TtlCache
+import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.async
 import kotlinx.coroutines.awaitAll
 import kotlinx.coroutines.coroutineScope
 import kotlinx.coroutines.flow.Flow
+import kotlinx.coroutines.flow.catch
+import kotlinx.coroutines.flow.emitAll
 import kotlinx.coroutines.flow.map
+import kotlinx.coroutines.flow.onEach
 import kotlinx.coroutines.withTimeoutOrNull
 import org.json.JSONArray
 import org.json.JSONObject
@@ -72,6 +79,15 @@ class FinancialIntelligenceRepository(
 
     fun isOpenRouterConfigured(): Boolean = openRouterClient.hasValidApiKey()
 
+    fun hasOpenRouterKey(): Boolean = openRouterClient.hasValidApiKey()
+
+    fun resolveEffectiveModel(model: FreeLlmModel): FreeLlmModel =
+        if (openRouterClient.hasValidApiKey() && model.usesGeminiSearch) {
+            FreeLlmModel.OPENROUTER_FREE
+        } else {
+            model
+        }
+
     fun isAiReady(model: FreeLlmModel): Boolean =
         model.usesGeminiSearch || openRouterClient.hasValidApiKey()
 
@@ -82,8 +98,10 @@ class FinancialIntelligenceRepository(
         userPrompt: String,
         model: FreeLlmModel,
         temperature: Double = 0.2,
-        maxTokens: Int = 4096
+        maxTokens: Int = 2400
     ): Result<UnifiedLlmJsonResult> {
+        val boundedMaxTokens = maxTokens.coerceIn(512, 3500)
+
         suspend fun runGemini(): Result<UnifiedLlmJsonResult> {
             val groundedPrompt = "$userPrompt\n\nIMPORTANT: Return ONLY a single strictly valid JSON object with no surrounding markdown or commentary."
             val res = geminiSearchClient.completeGroundedJson(
@@ -113,7 +131,8 @@ class FinancialIntelligenceRepository(
                 ),
                 preferredModel = targetModel,
                 expectJson = true,
-                temperature = temperature
+                temperature = temperature,
+                maxTokens = boundedMaxTokens
             )
             val orData = orRes.getOrElse { return Result.failure(it) }
             val orJson = openRouterClient.extractJsonObject(orData.content)
@@ -129,20 +148,14 @@ class FinancialIntelligenceRepository(
             )
         }
 
-        if (model.usesGeminiSearch || !openRouterClient.hasValidApiKey()) {
-            val geminiRes = runGemini()
-            if (geminiRes.isSuccess) return geminiRes
-            // Automatic failover to OpenRouter $0 free tier if Gemini quota is exceeded or temporarily unavailable
-            if (openRouterClient.hasValidApiKey()) {
-                val fallback = runOpenRouter(FreeLlmModel.OPENROUTER_FREE)
-                if (fallback.isSuccess) return fallback
-            }
-            return geminiRes
+        if (openRouterClient.hasValidApiKey()) {
+            val effectiveModel = resolveEffectiveModel(model)
+            val orResult = runOpenRouter(effectiveModel)
+            if (orResult.isSuccess) return orResult
+            // Fallback to Gemini only if all OpenRouter free models fail
+            return runGemini()
         }
 
-        val orResult = runOpenRouter(model)
-        if (orResult.isSuccess) return orResult
-        // Seamless automatic fallback to Gemini 4 Hydrogen + Google Search if OpenRouter free tier is busy
         return runGemini()
     }
 
@@ -179,7 +192,8 @@ class FinancialIntelligenceRepository(
     ): IpoFeedSnapshot = coroutineScope {
         val todayIso = LiveDataFetcher.todayIstIso()
         val todayDisplay = LiveDataFetcher.todayIstDisplay()
-        val cacheKey = "ipo_feed_ig_${todayIso}_${model.modelId}"
+        val effectiveModel = resolveEffectiveModel(model)
+        val cacheKey = "ipo_feed_ig_${todayIso}_${effectiveModel.modelId}"
         cache.get<IpoFeedSnapshot>(cacheKey, forceRefresh)?.let { return@coroutineScope it }
 
         // Fetch live structured InvestorGain JSON/HTML data + fresh India IPO RSS feeds in parallel
@@ -369,17 +383,42 @@ class FinancialIntelligenceRepository(
                     publishedAtMs = System.currentTimeMillis()
                 )
             )
-            // Attach up to 1 matching fresh RSS headline for added context
-            if (compKey.length >= 4) {
-                headlines.firstOrNull { h ->
+            // Attach up to 2 matching fresh RSS headlines for added context & band recovery
+            val matchingHeadlines = if (compKey.length >= 4) {
+                headlines.filter { h ->
                     val hKey = liveDataFetcher.normalizeCompanyKey(h.title)
                     hKey.contains(compKey.take(10))
-                }?.let { matchingNews ->
-                    if (cites.none { it.url == matchingNews.url }) {
-                        cites.add(matchingNews)
-                    }
+                }.take(2)
+            } else emptyList()
+            matchingHeadlines.forEach { matchingNews ->
+                if (cites.none { it.url == matchingNews.url }) {
+                    cites.add(matchingNews)
                 }
             }
+
+            // Recover usable price band from matched RSS news if InvestorGain listed TBA
+            val parsedRecBand = IpoPricingMath.parsePriceBand(
+                raw = rec.priceBandText,
+                minHint = rec.lowerPriceInr.takeIf { it > 0.0 },
+                maxHint = rec.upperPriceInr.takeIf { it > 0.0 }
+            ).let { existingBand ->
+                if (existingBand.isUsable) {
+                    existingBand
+                } else {
+                    IpoPricingMath.extractPriceBandFromTexts(
+                        matchingHeadlines.flatMap { listOf(it.title, it.snippet) }
+                    )
+                }
+            }
+
+            val math = IpoPricingMath.calculateGmpAndListingMath(
+                lowerPriceInr = parsedRecBand.lowerPriceInr,
+                upperPriceInr = parsedRecBand.upperPriceInr,
+                lotSize = rec.lotSize,
+                rawGmpInr = rec.gmpInr ?: IpoPricingMath.extractSignedRupeeNumber(rec.gmpText),
+                rawGmpPct = rec.gmpPercent.takeIf { it != 0.0 },
+                rawEstListingInr = rec.estListingInr ?: IpoPricingMath.extractSignedRupeeNumber(rec.estListingText)
+            )
 
             val openDisplay = when {
                 verifiedStatus == IpoStatus.DRHP_PIPELINE -> "Dates TBA"
@@ -396,10 +435,15 @@ class FinancialIntelligenceRepository(
                 else -> "Dates TBA"
             }
 
-            val verdict = computeQuickVerdictFromInvestorGain(rec)
+            val resolvedPct = math.gmpPercent ?: rec.gmpPercent
+            val verdict = computeQuickVerdictFromInvestorGain(rec.copy(gmpPercent = resolvedPct))
             val splitSummary = buildString {
-                if (rec.estListingText.isNotBlank() && rec.estListingText != "--") {
-                    append("Est. Listing: ${rec.estListingText}")
+                if (math.estListingUpperInr != null && math.estListingDisplay != "Awaiting Price Band / GMP") {
+                    append("Est. Listing: ${math.estListingDisplay}")
+                    if (math.estLotGainInr != null) {
+                        val lotSign = if (math.estLotGainInr >= 0) "+" else "-"
+                        append(String.format(Locale.US, " (%s₹%,.0f/lot)", lotSign, kotlin.math.abs(math.estLotGainInr)))
+                    }
                 }
                 if (rec.fireRating.isNotBlank()) {
                     if (isNotEmpty()) append(" • ")
@@ -422,21 +466,26 @@ class FinancialIntelligenceRepository(
                     openDateIso = rec.openDateIso,
                     closeDateIso = rec.closeDateIso,
                     listingDateIso = rec.listingDateIso,
-                    priceBandInr = rec.priceBandText.ifBlank { "TBA" },
-                    upperPriceInr = rec.upperPriceInr,
+                    priceBandInr = math.priceBandDisplay,
+                    upperPriceInr = math.upperPriceInr,
                     lotSize = rec.lotSize,
-                    minRetailInvestmentInr = rec.minRetailInr.ifBlank { "TBA" },
+                    minRetailInvestmentInr = math.minRetailDisplay,
                     issueSizeSummary = rec.issueSizeText.ifBlank { "TBA" },
                     freshVsOfs = splitSummary,
                     qibSub = rec.qibSub.ifBlank { "TBA" },
                     niiSub = rec.niiSub.ifBlank { "TBA" },
                     retailSub = rec.retailSub.ifBlank { "TBA" },
                     totalSub = rec.subTotalText.ifBlank { "TBA" },
-                    gmpRupeesText = rec.gmpText.ifBlank { "Awaiting GMP" },
-                    gmpPercentEstimate = rec.gmpPercent,
+                    gmpRupeesText = math.gmpDisplay,
+                    gmpPercentEstimate = resolvedPct,
                     quickVerdict = verdict,
                     detailUrl = rec.detailUrl.ifBlank { rec.gmpUrl },
-                    citations = cites
+                    citations = cites,
+                    lowerPriceInr = math.lowerPriceInr,
+                    gmpInr = math.gmpInr,
+                    estimatedListingPriceInr = math.estListingUpperInr,
+                    estimatedListingRangeText = math.estListingDisplay,
+                    estimatedLotGainInr = math.estLotGainInr
                 )
             )
         }
@@ -482,6 +531,7 @@ class FinancialIntelligenceRepository(
             val rawName = news.title.substringBefore(" IPO").substringBefore(":").trim().take(48)
             val key = liveDataFetcher.normalizeCompanyKey(rawName)
             if (rawName.length >= 3 && key.isNotBlank() && key !in existingKeys) {
+                val parsedBand = IpoPricingMath.extractPriceBandFromTexts(listOf(news.title, news.snippet))
                 extras.add(
                     IpoIssue(
                         id = "drhp_rss_$idx",
@@ -491,8 +541,8 @@ class FinancialIntelligenceRepository(
                         status = IpoStatus.DRHP_PIPELINE,
                         openDate = "Dates TBA",
                         closeDate = "Awaiting RHP",
-                        priceBandInr = "TBA",
-                        upperPriceInr = 0.0,
+                        priceBandInr = parsedBand.displayBand,
+                        upperPriceInr = parsedBand.upperPriceInr,
                         lotSize = 0,
                         minRetailInvestmentInr = "TBA",
                         issueSizeSummary = "See DRHP",
@@ -504,7 +554,8 @@ class FinancialIntelligenceRepository(
                         gmpRupeesText = "Not Active Yet",
                         gmpPercentEstimate = 0.0,
                         quickVerdict = "NEUTRAL / HIGH RISK",
-                        citations = listOf(news)
+                        citations = listOf(news),
+                        lowerPriceInr = parsedBand.lowerPriceInr
                     )
                 )
             }
@@ -569,7 +620,7 @@ class FinancialIntelligenceRepository(
         headlines: List<NewsCitation>,
         model: FreeLlmModel
     ): Pair<List<IpoIssue>, Boolean> {
-        if (!openRouterClient.hasValidApiKey() || headlines.isEmpty()) {
+        if (!isAiReady(model) || headlines.isEmpty()) {
             return supplementDrhpFromHeadlines(emptyList(), headlines) to false
         }
 
@@ -595,8 +646,8 @@ class FinancialIntelligenceRepository(
             Return strictly valid JSON with key "ipos" (array of objects):
             - id, companyName, sector, boardType ("Mainboard" or "SME"), status ("OPEN", "UPCOMING", "DRHP_PIPELINE", or "LISTED")
             - openDate, closeDate, openDateIso, closeDateIso, listingDateIso
-            - priceBandInr, upperPriceInr, lotSize, minRetailInvestmentInr, issueSizeSummary, freshVsOfs
-            - qibSub, niiSub, retailSub, totalSub, gmpRupeesText, gmpPercentEstimate
+            - priceBandInr (e.g. "₹285 – ₹300"), lowerPriceInr, upperPriceInr, lotSize, minRetailInvestmentInr, issueSizeSummary, freshVsOfs
+            - qibSub, niiSub, retailSub, totalSub, gmpRupeesText (e.g. "₹45" or "+₹45"), gmpPercentEstimate
             - quickVerdict ("STRONG APPLY", "APPLY FOR LISTING GAINS ONLY", "NEUTRAL / HIGH RISK", or "AVOID")
             - newsIndices (array of 1-based integers referencing [N1..N24])
 
@@ -604,20 +655,15 @@ class FinancialIntelligenceRepository(
             $newsBlock
         """.trimIndent()
 
-        val result = openRouterClient.complete(
-            messages = listOf(
-                OpenRouterChatMessage(
-                    "system",
-                    "You are a precision Indian IPO calendar validator. Today is $todayIso. Never hallucinate IPO dates, never place closed IPOs in OPEN, never place unlaunched IPOs in LISTED. Return strictly valid JSON."
-                ),
-                OpenRouterChatMessage("user", prompt)
-            ),
-            preferredModel = model,
-            expectJson = true,
-            temperature = 0.1
+        val result = completeIntelligenceJson(
+            systemPrompt = "You are a precision Indian IPO calendar validator. Today is $todayIso. Never hallucinate IPO dates, never place closed IPOs in OPEN, never place unlaunched IPOs in LISTED. Always extract exact IPO price bands (lower & upper) and raw GMP ₹ when present. Return strictly valid JSON.",
+            userPrompt = prompt,
+            model = model,
+            temperature = 0.1,
+            maxTokens = 2600
         )
 
-        val json = result.getOrNull()?.content?.let { openRouterClient.extractJsonObject(it) }
+        val json = result.getOrNull()?.json
         val arr = json?.optJSONArray("ipos")
         if (arr != null && arr.length() > 0) {
             val validated = mutableListOf<IpoIssue>()
@@ -639,9 +685,41 @@ class FinancialIntelligenceRepository(
                 val listIso = obj.optString("listingDateIso", "").trim()
 
                 val rawStatus = obj.optString("status", "")
-                val gmpText = obj.optString("gmpRupeesText", "Awaiting GMP")
-                val priceBand = obj.optString("priceBandInr", "TBA")
-                val hasRealListingDetails = priceBand != "TBA" || gmpText != "Awaiting GMP" || listIso.isNotBlank()
+                val rawGmpText = obj.optString("gmpRupeesText", "Awaiting GMP")
+                val rawPriceBand = obj.optString("priceBandInr", "TBA")
+                val rawLower = obj.optDouble("lowerPriceInr", 0.0).takeIf { !it.isNaN() && it > 0.0 }
+                val rawUpper = obj.optDouble("upperPriceInr", 0.0).takeIf { !it.isNaN() && it > 0.0 }
+                val rawLotSize = obj.optInt("lotSize", 0).coerceAtLeast(0)
+                val rawGmpPct = obj.optDouble("gmpPercentEstimate", Double.NaN).takeIf { !it.isNaN() && it != 0.0 }
+
+                val srcIndices = obj.optJSONArray("newsIndices")
+                val cites = mutableListOf<NewsCitation>()
+                if (srcIndices != null) {
+                    for (j in 0 until srcIndices.length()) {
+                        val idx = srcIndices.optInt(j, -1) - 1
+                        if (idx in headlines.indices) cites.add(headlines[idx])
+                    }
+                }
+
+                val parsedBand = IpoPricingMath.parsePriceBand(
+                    raw = rawPriceBand,
+                    minHint = rawLower,
+                    maxHint = rawUpper
+                ).let { b ->
+                    if (b.isUsable) b else IpoPricingMath.extractPriceBandFromTexts(
+                        cites.flatMap { listOf(it.title, it.snippet) }
+                    )
+                }
+                val math = IpoPricingMath.calculateGmpAndListingMath(
+                    lowerPriceInr = parsedBand.lowerPriceInr,
+                    upperPriceInr = parsedBand.upperPriceInr,
+                    lotSize = rawLotSize,
+                    rawGmpInr = IpoPricingMath.extractSignedRupeeNumber(rawGmpText),
+                    rawGmpPct = rawGmpPct ?: IpoPricingMath.extractPercentNumber(rawGmpText),
+                    rawEstListingInr = null
+                )
+
+                val hasRealListingDetails = math.upperPriceInr > 0.0 || math.gmpInr != null || listIso.isNotBlank()
 
                 val verifiedStatus = classifyIpoDeterministically(
                     rawStatus = rawStatus,
@@ -652,12 +730,12 @@ class FinancialIntelligenceRepository(
                     todayIso = todayIso
                 ) ?: continue
 
-                val srcIndices = obj.optJSONArray("newsIndices")
-                val cites = mutableListOf<NewsCitation>()
-                if (srcIndices != null) {
-                    for (j in 0 until srcIndices.length()) {
-                        val idx = srcIndices.optInt(j, -1) - 1
-                        if (idx in headlines.indices) cites.add(headlines[idx])
+                val resolvedFreshVsOfs = obj.optString("freshVsOfs", "").trim().let { rawFresh ->
+                    if (math.estListingUpperInr != null) {
+                        val estPrefix = "Est. Listing: ${math.estListingDisplay}"
+                        if (rawFresh.isBlank() || rawFresh.equals("TBA", true)) estPrefix else "$estPrefix • $rawFresh"
+                    } else {
+                        rawFresh.ifBlank { "TBA" }
                     }
                 }
 
@@ -673,26 +751,33 @@ class FinancialIntelligenceRepository(
                         openDateIso = openIso,
                         closeDateIso = closeIso,
                         listingDateIso = listIso,
-                        priceBandInr = priceBand.ifBlank { "TBA" },
-                        upperPriceInr = obj.optDouble("upperPriceInr", 0.0).let { if (it.isNaN() || it < 0) 0.0 else it },
-                        lotSize = obj.optInt("lotSize", 0).coerceAtLeast(0),
-                        minRetailInvestmentInr = obj.optString("minRetailInvestmentInr", "TBA").ifBlank { "TBA" },
+                        priceBandInr = math.priceBandDisplay,
+                        upperPriceInr = math.upperPriceInr,
+                        lotSize = rawLotSize,
+                        minRetailInvestmentInr = math.minRetailDisplay.takeIf { it != "TBA" }
+                            ?: obj.optString("minRetailInvestmentInr", "TBA").ifBlank { "TBA" },
                         issueSizeSummary = obj.optString("issueSizeSummary", "TBA").ifBlank { "TBA" },
-                        freshVsOfs = obj.optString("freshVsOfs", "TBA").ifBlank { "TBA" },
+                        freshVsOfs = resolvedFreshVsOfs,
                         qibSub = obj.optString("qibSub", "TBA").ifBlank { "TBA" },
                         niiSub = obj.optString("niiSub", "TBA").ifBlank { "TBA" },
                         retailSub = obj.optString("retailSub", "TBA").ifBlank { "TBA" },
                         totalSub = obj.optString("totalSub", "TBA").ifBlank { "TBA" },
-                        gmpRupeesText = gmpText.ifBlank { "Awaiting GMP" },
-                        gmpPercentEstimate = obj.optDouble("gmpPercentEstimate", 0.0).let { if (it.isNaN()) 0.0 else it },
+                        gmpRupeesText = math.gmpDisplay,
+                        gmpPercentEstimate = math.gmpPercent ?: 0.0,
                         quickVerdict = obj.optString("quickVerdict", "NEUTRAL / HIGH RISK").ifBlank { "NEUTRAL / HIGH RISK" },
-                        citations = cites
+                        citations = cites,
+                        lowerPriceInr = math.lowerPriceInr,
+                        gmpInr = math.gmpInr,
+                        estimatedListingPriceInr = math.estListingUpperInr,
+                        estimatedListingRangeText = math.estListingDisplay,
+                        estimatedLotGainInr = math.estLotGainInr
                     )
                 )
             }
 
             val sorted = validated
                 .distinctBy { it.companyName.lowercase() }
+                .distinctBy { it.id }
                 .sortedWith(
                     compareBy<IpoIssue> { it.status.ordinal }
                         .thenBy { it.openDateIso.ifBlank { "9999-99-99" } }
@@ -714,7 +799,8 @@ class FinancialIntelligenceRepository(
         val cleanName = ipoName.trim()
         val todayIso = LiveDataFetcher.todayIstIso()
         val todayDisplay = LiveDataFetcher.todayIstDisplay()
-        val cacheKey = "ipo_deep_ig_${todayIso}_${cleanName.lowercase()}_${model.modelId}"
+        val effectiveModel = resolveEffectiveModel(model)
+        val cacheKey = "ipo_deep_ig_${todayIso}_${cleanName.lowercase()}_${effectiveModel.modelId}"
         cache.get<IpoDeepDiveVerdict>(cacheKey, forceRefresh)?.let { return@coroutineScope it }
 
         // Look up matching InvestorGain record even when user typed the IPO name manually
@@ -729,7 +815,13 @@ class FinancialIntelligenceRepository(
 
         val igDetailsDeferred = async {
             withTimeoutOrNull(12_000L) {
-                liveDataFetcher.fetchInvestorGainIpoDetails(cleanName, targetDetailUrl)
+                liveDataFetcher.fetchInvestorGainIpoDetails(
+                    ipoName = cleanName,
+                    detailUrl = targetDetailUrl,
+                    fallbackUpperPriceInr = existingIssue?.upperPriceInr?.takeIf { it > 0.0 }
+                        ?: matchedIg?.upperPriceInr?.takeIf { it > 0.0 }
+                        ?: 0.0
+                )
             }
         }
         val gmpDeferred = async {
@@ -813,24 +905,62 @@ class FinancialIntelligenceRepository(
 
         val nifty = niftyDeferred.await()
 
-        val resolvedUpperPrice = existingIssue?.upperPriceInr?.takeIf { it > 0.0 }
-            ?: matchedIg?.upperPriceInr?.takeIf { it > 0.0 }
-            ?: igDetails?.priceBand?.let { Regex("(\\d[\\d,]*(?:\\.\\d+)?)").findAll(it).lastOrNull()?.groupValues?.get(1)?.replace(",", "")?.toDoubleOrNull() }
-            ?: 0.0
+        val issueParsedBand = existingIssue?.takeIf { it.upperPriceInr > 0.0 || (it.priceBandInr.isNotBlank() && it.priceBandInr != "TBA") }?.let {
+            IpoPricingMath.parsePriceBand(
+                raw = it.priceBandInr,
+                minHint = it.lowerPriceInr.takeIf { p -> p > 0.0 },
+                maxHint = it.upperPriceInr.takeIf { p -> p > 0.0 }
+            )
+        }
+        val igListParsedBand = matchedIg?.takeIf { it.upperPriceInr > 0.0 || (it.priceBandText.isNotBlank() && it.priceBandText != "TBA") }?.let {
+            IpoPricingMath.parsePriceBand(
+                raw = it.priceBandText,
+                minHint = it.lowerPriceInr.takeIf { p -> p > 0.0 },
+                maxHint = it.upperPriceInr.takeIf { p -> p > 0.0 }
+            )
+        }
+        val igDetailParsedBand = igDetails?.takeIf { it.upperPriceInr > 0.0 || it.priceBand.isNotBlank() }?.let {
+            IpoPricingMath.parsePriceBand(
+                raw = it.priceBand,
+                minHint = it.lowerPriceInr.takeIf { p -> p > 0.0 },
+                maxHint = it.upperPriceInr.takeIf { p -> p > 0.0 }
+            )
+        }
+        val rssParsedBand = IpoPricingMath.extractPriceBandFromTexts(
+            rssCitations.flatMap { listOf(it.title, it.snippet) } + listOfNotNull(igDetails?.rawKeyFacts)
+        )
+        val resolvedBand = listOfNotNull(issueParsedBand, igListParsedBand, igDetailParsedBand, rssParsedBand)
+            .firstOrNull { it.isUsable }
+            ?: IpoPricingMath.parsePriceBand("TBA")
+
         val resolvedLotSize = existingIssue?.lotSize?.takeIf { it > 0 }
             ?: matchedIg?.lotSize?.takeIf { it > 0 }
             ?: igDetails?.lotSize?.takeIf { it > 0 }
             ?: 0
-        val resolvedGmpPct = existingIssue?.gmpPercentEstimate?.takeIf { it != 0.0 }
-            ?: matchedIg?.gmpPercent
-            ?: 0.0
-        val resolvedGmpText = existingIssue?.gmpRupeesText?.takeIf { it.isNotBlank() && it != "Awaiting GMP" }
-            ?: matchedIg?.gmpText?.takeIf { it.isNotBlank() }
-            ?: "Awaiting GMP"
-        val resolvedPriceBand = existingIssue?.priceBandInr?.takeIf { it.isNotBlank() && it != "TBA" }
-            ?: matchedIg?.priceBandText?.takeIf { it.isNotBlank() && it != "TBA" }
-            ?: igDetails?.priceBand?.takeIf { it.isNotBlank() }
-            ?: "TBA"
+        val resolvedRawGmpInr = existingIssue?.gmpInr
+            ?: matchedIg?.gmpInr
+            ?: igDetails?.gmpInr
+            ?: IpoPricingMath.extractSignedRupeeNumber(existingIssue?.gmpRupeesText)
+            ?: IpoPricingMath.extractSignedRupeeNumber(matchedIg?.gmpText)
+        val resolvedRawGmpPct = existingIssue?.gmpPercentEstimate?.takeIf { it != 0.0 }
+            ?: matchedIg?.gmpPercent?.takeIf { it != 0.0 }
+            ?: igDetails?.gmpDailyTrend?.lastOrNull()?.gmpPercent
+        val resolvedRawEstInr = existingIssue?.estimatedListingPriceInr?.takeIf { it > 0.0 }
+            ?: matchedIg?.estListingInr?.takeIf { it > 0.0 }
+            ?: igDetails?.gmpDailyTrend?.lastOrNull()?.estimatedListingInr
+
+        val baseMath = IpoPricingMath.calculateGmpAndListingMath(
+            lowerPriceInr = resolvedBand.lowerPriceInr,
+            upperPriceInr = resolvedBand.upperPriceInr,
+            lotSize = resolvedLotSize,
+            rawGmpInr = resolvedRawGmpInr,
+            rawGmpPct = resolvedRawGmpPct,
+            rawEstListingInr = resolvedRawEstInr
+        )
+        val resolvedUpperPrice = baseMath.upperPriceInr
+        val resolvedGmpPct = baseMath.gmpPercent ?: 0.0
+        val resolvedGmpText = baseMath.gmpDisplay
+        val resolvedPriceBand = baseMath.priceBandDisplay
         val resolvedDates = existingIssue?.let { "${it.openDate} – ${it.closeDate}" }
             ?: matchedIg?.let { "${it.openDateDisplay} – ${it.closeDateDisplay}" }
             ?: "Dates TBA"
@@ -839,7 +969,7 @@ class FinancialIntelligenceRepository(
             ?: "LIVE CHECK"
 
         val issueMeta = buildString {
-            append("Verified InvestorGain Metadata: Status=$resolvedStatusLabel, Dates=$resolvedDates, PriceBand=$resolvedPriceBand, LotSize=$resolvedLotSize, GMP=$resolvedGmpText.")
+            append("Verified InvestorGain Metadata: Status=$resolvedStatusLabel, Dates=$resolvedDates, PriceBand=$resolvedPriceBand (Cap=₹$resolvedUpperPrice), LotSize=$resolvedLotSize, GMP=$resolvedGmpText, AppCalcEstListing=${baseMath.estListingDisplay}.")
             if (existingIssue != null) {
                 append(" Sub(QIB=${existingIssue.qibSub}, NII=${existingIssue.niiSub}, Retail=${existingIssue.retailSub}, Total=${existingIssue.totalSub}), IssueSize=${existingIssue.issueSizeSummary}.")
             } else if (matchedIg != null) {
@@ -921,8 +1051,11 @@ class FinancialIntelligenceRepository(
             Return strictly valid JSON with exact fields:
             - liveStatusLabel: one of "OPEN NOW", "UPCOMING", "RECENTLY LISTED", "CLOSED / ALLOTMENT", "DRHP FILED / TBA"
             - issueDatesSummary: string in "DD MMM – DD MMM YYYY" format or "Dates TBA"
-            - upperPriceInr: number (0 if unknown)
+            - priceBandInr: official price band string (e.g. "₹285 – ₹300" or "TBA" if not announced yet — search official RHP/NSE filings via Google Search when missing)
+            - lowerPriceInr: number (lower floor price in ₹, 0 if unknown)
+            - upperPriceInr: number (upper cap / cut-off price in ₹, 0 if unknown)
             - lotSize: integer (0 if unknown)
+            - gmpRupees: number or null (raw grey market premium in ₹ per share if reported; null if unknown — note websites hide listing % due to SEBI rules, app calculates % and listing gain mathematically)
             - gmpPercentEstimate: number (0 if unknown)
             - overallVerdict: one of "STRONG APPLY", "APPLY FOR LISTING GAINS ONLY", "NEUTRAL / HIGH RISK", "AVOID"
             - profitEarnScore: integer 0 to 100
@@ -958,7 +1091,7 @@ class FinancialIntelligenceRepository(
             userPrompt = prompt,
             model = model,
             temperature = 0.15,
-            maxTokens = 6144
+            maxTokens = 3200
         )
 
         val unified = result.getOrNull()
@@ -993,9 +1126,48 @@ class FinancialIntelligenceRepository(
                 else -> "Audited financial breakdown is not yet published on InvestorGain for this issue."
             }
 
-            val llmUpper = json.optDouble("upperPriceInr", resolvedUpperPrice).let { if (it.isNaN() || it <= 0.0) resolvedUpperPrice else it }
+            val llmRawBand = json.optString("priceBandInr", "").trim()
+            val llmLower = json.optDouble("lowerPriceInr", 0.0).takeIf { !it.isNaN() && it > 0.0 }
+            val llmUpperRaw = json.optDouble("upperPriceInr", 0.0).takeIf { !it.isNaN() && it > 0.0 }
+            val llmParsedBand = IpoPricingMath.parsePriceBand(
+                raw = llmRawBand,
+                minHint = llmLower,
+                maxHint = llmUpperRaw
+            )
+            // Keep verified scraped price band if usable; otherwise adopt Google Search / LLM price band
+            val finalBand = if (resolvedBand.isUsable) {
+                resolvedBand
+            } else if (llmParsedBand.isUsable) {
+                llmParsedBand
+            } else {
+                resolvedBand
+            }
+
             val llmLot = json.optInt("lotSize", resolvedLotSize).let { if (it <= 0) resolvedLotSize else it }
-            val llmGmp = json.optDouble("gmpPercentEstimate", resolvedGmpPct).let { if (it.isNaN()) resolvedGmpPct else it }
+            val llmGmpInr = if (json.has("gmpRupees") && !json.isNull("gmpRupees")) {
+                json.optDouble("gmpRupees", Double.NaN).takeIf { !it.isNaN() }
+            } else null
+            val llmEstListing = IpoPricingMath.extractSignedRupeeNumber(json.optString("projectedListingPriceRange", ""))
+                ?.takeIf { it > 0.0 }
+            val llmGmpPct = json.optDouble("gmpPercentEstimate", Double.NaN).takeIf { !it.isNaN() && it != 0.0 }
+
+            val igGmpTrendRaw = igDetails?.gmpDailyTrend.orEmpty()
+            val llmGmpTrendRaw = parseGmpDailyTrend(json.optJSONArray("gmpDailyTrend"), finalBand.upperPriceInr)
+            val rawCombinedTrend = igGmpTrendRaw.ifEmpty { llmGmpTrendRaw }
+
+            val effectiveRawGmpInr = resolvedRawGmpInr ?: rawCombinedTrend.lastOrNull()?.gmpInr ?: llmGmpInr
+            val finalMath = IpoPricingMath.calculateGmpAndListingMath(
+                lowerPriceInr = finalBand.lowerPriceInr,
+                upperPriceInr = finalBand.upperPriceInr,
+                lotSize = llmLot,
+                rawGmpInr = effectiveRawGmpInr,
+                rawGmpPct = resolvedRawGmpPct ?: llmGmpPct,
+                rawEstListingInr = resolvedRawEstInr ?: llmEstListing
+            )
+            val finalGmpPct = finalMath.gmpPercent ?: llmGmpPct ?: resolvedGmpPct
+            val finalGmpTrend = IpoPricingMath.backfillGmpTrendPoints(rawCombinedTrend, finalMath.upperPriceInr)
+            val finalGmpTrendNote = buildGmpTrendNote(cleanName, finalGmpTrend, finalMath.gmpDisplay, finalMath.upperPriceInr)
+
             val llmPeers = parsePeerComparisons(json.optJSONArray("peerComparisons"), cleanName)
             val finalPeers = mergePeerComparisons(igDetails, llmPeers, cleanName)
             val finalPeerNote = json.optString("peerComparisonNote", "").trim().ifBlank {
@@ -1047,18 +1219,24 @@ class FinancialIntelligenceRepository(
                 totalLive = resolvedTotal
             )
 
-            val igGmpTrend = igDetails?.gmpDailyTrend.orEmpty()
-            val llmGmpTrend = parseGmpDailyTrend(json.optJSONArray("gmpDailyTrend"), llmUpper)
-            val finalGmpTrend = igGmpTrend.ifEmpty { llmGmpTrend }
-            val finalGmpTrendNote = buildGmpTrendNote(cleanName, finalGmpTrend, resolvedGmpText)
+            val resolvedProjectedListing = if (finalMath.estListingUpperInr != null) {
+                finalMath.estListingDisplay
+            } else {
+                json.optString("projectedListingPriceRange", finalMath.estListingDisplay).ifBlank { finalMath.estListingDisplay }
+            }
+            val resolvedExpectedGain = if (finalMath.gmpPercent != null || finalMath.gmpInr != null) {
+                finalMath.listingGainSummary
+            } else {
+                json.optString("expectedGainPercentRange", finalMath.listingGainSummary).ifBlank { finalMath.listingGainSummary }
+            }
 
             IpoDeepDiveVerdict(
                 ipoName = cleanName,
                 liveStatusLabel = json.optString("liveStatusLabel", resolvedStatusLabel).ifBlank { resolvedStatusLabel },
                 issueDatesSummary = json.optString("issueDatesSummary", resolvedDates).ifBlank { resolvedDates },
-                upperPriceInr = llmUpper,
+                upperPriceInr = finalMath.upperPriceInr,
                 lotSize = llmLot,
-                gmpPercentEstimate = llmGmp,
+                gmpPercentEstimate = finalGmpPct,
                 overallVerdict = json.optString("overallVerdict", "NEUTRAL / HIGH RISK"),
                 profitEarnScore = json.optInt("profitEarnScore", 60).coerceIn(0, 100),
                 plainEnglishReasoning = json.optString("plainEnglishReasoning", "Grounded in live InvestorGain & news data as of $todayDisplay."),
@@ -1073,8 +1251,8 @@ class FinancialIntelligenceRepository(
                 peerComparisons = finalPeers,
                 peerComparisonNote = finalPeerNote,
                 goodForListingGain = json.optString("goodForListingGain", "Moderate"),
-                projectedListingPriceRange = json.optString("projectedListingPriceRange", resolvedPriceBand),
-                expectedGainPercentRange = json.optString("expectedGainPercentRange", resolvedGmpText),
+                projectedListingPriceRange = resolvedProjectedListing,
+                expectedGainPercentRange = resolvedExpectedGain,
                 gmpAndMomentumNote = json.optString("gmpAndMomentumNote", "Based on latest live InvestorGain GMP and institutional bidding trends."),
                 qibSubLive = resolvedQib,
                 niiSubLive = resolvedNii,
@@ -1099,7 +1277,13 @@ class FinancialIntelligenceRepository(
                 googleSearchQueries = unified.searchQueries,
                 googleSearchGrounded = unified.googleSearchGrounded,
                 modelUsed = unified.modelUsed,
-                aiGrounded = true
+                aiGrounded = true,
+                priceBandInr = finalMath.priceBandDisplay,
+                lowerPriceInr = finalMath.lowerPriceInr,
+                gmpInr = finalMath.gmpInr,
+                estimatedListingPriceInr = finalMath.estListingUpperInr,
+                estimatedLotGainInr = finalMath.estLotGainInr,
+                gmpCalculationFormula = finalMath.mathFormulaExplanation
             )
         } else {
             val errMsg = result.exceptionOrNull()?.message ?: "AI engine temporarily busy"
@@ -1107,11 +1291,8 @@ class FinancialIntelligenceRepository(
                 cleanName = cleanName,
                 resolvedStatusLabel = resolvedStatusLabel,
                 resolvedDates = resolvedDates,
-                resolvedUpperPrice = resolvedUpperPrice,
+                math = baseMath,
                 resolvedLotSize = resolvedLotSize,
-                resolvedGmpPct = resolvedGmpPct,
-                resolvedGmpText = resolvedGmpText,
-                resolvedPriceBand = resolvedPriceBand,
                 quickVerdict = existingIssue?.quickVerdict ?: matchedIg?.let { computeQuickVerdictFromInvestorGain(it) } ?: "NEUTRAL / HIGH RISK",
                 igDetails = igDetails,
                 qibLiveFallback = existingIssue?.qibSub ?: matchedIg?.qibSub ?: "TBA",
@@ -1134,11 +1315,8 @@ class FinancialIntelligenceRepository(
         cleanName: String,
         resolvedStatusLabel: String,
         resolvedDates: String,
-        resolvedUpperPrice: Double,
+        math: GmpListingMathResult,
         resolvedLotSize: Int,
-        resolvedGmpPct: Double,
-        resolvedGmpText: String,
-        resolvedPriceBand: String,
         quickVerdict: String,
         igDetails: InvestorGainDetailSnapshot?,
         qibLiveFallback: String = "TBA",
@@ -1151,6 +1329,11 @@ class FinancialIntelligenceRepository(
         noteReason: String,
         modelLabel: String
     ): IpoDeepDiveVerdict {
+        val resolvedUpperPrice = math.upperPriceInr
+        val resolvedGmpPct = math.gmpPercent ?: 0.0
+        val resolvedGmpText = math.gmpDisplay
+        val resolvedPriceBand = math.priceBandDisplay
+
         val yearly = igDetails?.yearlyFinancials.orEmpty()
         val quarterly = igDetails?.quarterlyFinancials.orEmpty()
         val series = yearly.ifEmpty { quarterly }
@@ -1177,7 +1360,7 @@ class FinancialIntelligenceRepository(
                 cleanName, revDir, first.revenueCrores, first.periodLabel, latest.revenueCrores, latest.periodLabel, patState
             )
         } else {
-            "Live schedule, price band ($resolvedPriceBand), and GMP ($resolvedGmpText) loaded from InvestorGain as of $todayDisplay. Tap the InvestorGain citation below to inspect full RHP tables."
+            "Live schedule, price band ($resolvedPriceBand), and app-calculated GMP ($resolvedGmpText) loaded from InvestorGain as of $todayDisplay. Tap the InvestorGain citation below to inspect full RHP tables."
         }
 
         val revPatSummary = if (series.isNotEmpty()) {
@@ -1236,7 +1419,10 @@ class FinancialIntelligenceRepository(
         val directRetail = igDetails?.retailSub?.takeIf { it.isNotBlank() && !it.equals("TBA", true) } ?: retailLiveFallback
         val directTotal = igDetails?.totalSub?.takeIf { it.isNotBlank() && !it.equals("TBA", true) } ?: totalLiveFallback
         val directSubHist = igDetails?.subscriptionHistory.orEmpty()
-        val directGmpTrend = igDetails?.gmpDailyTrend.orEmpty()
+        val directGmpTrend = IpoPricingMath.backfillGmpTrendPoints(
+            igDetails?.gmpDailyTrend.orEmpty(),
+            resolvedUpperPrice
+        )
 
         return IpoDeepDiveVerdict(
             ipoName = cleanName,
@@ -1265,9 +1451,9 @@ class FinancialIntelligenceRepository(
                 resolvedGmpPct >= 5.0 -> "Moderate"
                 else -> "No"
             },
-            projectedListingPriceRange = resolvedPriceBand,
-            expectedGainPercentRange = resolvedGmpText,
-            gmpAndMomentumNote = "InvestorGain live GMP: $resolvedGmpText • $niftyCue.",
+            projectedListingPriceRange = math.estListingDisplay,
+            expectedGainPercentRange = math.listingGainSummary,
+            gmpAndMomentumNote = "Price Band $resolvedPriceBand • App-calculated GMP: $resolvedGmpText • $niftyCue.",
             qibSubLive = directQib,
             niiSubLive = directNii,
             retailSubLive = directRetail,
@@ -1282,7 +1468,7 @@ class FinancialIntelligenceRepository(
                 totalLive = directTotal
             ),
             gmpDailyTrend = directGmpTrend,
-            gmpTrendNote = buildGmpTrendNote(cleanName, directGmpTrend, resolvedGmpText),
+            gmpTrendNote = buildGmpTrendNote(cleanName, directGmpTrend, resolvedGmpText, resolvedUpperPrice),
             goodForLongTerm = directLongTermVerdict,
             longTermSimpleVerdictSummary = buildFallbackLongTermSummary(
                 companyName = cleanName,
@@ -1300,7 +1486,13 @@ class FinancialIntelligenceRepository(
             scorecard = directScorecard,
             citations = citations,
             modelUsed = modelLabel,
-            aiGrounded = false
+            aiGrounded = false,
+            priceBandInr = math.priceBandDisplay,
+            lowerPriceInr = math.lowerPriceInr,
+            gmpInr = math.gmpInr,
+            estimatedListingPriceInr = math.estListingUpperInr,
+            estimatedLotGainInr = math.estLotGainInr,
+            gmpCalculationFormula = math.mathFormulaExplanation
         )
     }
 
@@ -1408,7 +1600,8 @@ class FinancialIntelligenceRepository(
     private fun buildGmpTrendNote(
         companyName: String,
         trend: List<IpoGmpTrendPoint>,
-        resolvedGmpText: String
+        resolvedGmpText: String,
+        upperPriceInr: Double = 0.0
     ): String {
         if (trend.size >= 2) {
             val first = trend.first()
@@ -1425,21 +1618,31 @@ class FinancialIntelligenceRepository(
                 lastChange < -0.5 -> String.format(Locale.US, "Latest update dipped -₹%.0f.", kotlin.math.abs(lastChange))
                 else -> "Latest daily update was unchanged."
             }
+            val estSuffix = if (upperPriceInr > 0.0) {
+                val est = (upperPriceInr + latest.gmpInr).coerceAtLeast(0.0)
+                val pct = (latest.gmpInr / upperPriceInr) * 100.0
+                String.format(Locale.US, " Est. Listing: ₹%.0f (%+.1f%% vs ₹%.0f cap).", est, pct, upperPriceInr)
+            } else ""
             return String.format(
                 Locale.US,
-                "%s GMP %s from ₹%.0f (%s) to ₹%.0f (%s). %s",
-                companyName, direction, first.gmpInr, first.dateLabel, latest.gmpInr, latest.dateLabel, recentNote
+                "%s GMP %s from ₹%.0f (%s) to ₹%.0f (%s). %s%s",
+                companyName, direction, first.gmpInr, first.dateLabel, latest.gmpInr, latest.dateLabel, recentNote, estSuffix
             )
         }
         if (trend.size == 1) {
             val only = trend.first()
+            val estSuffix = if (upperPriceInr > 0.0) {
+                val est = (upperPriceInr + only.gmpInr).coerceAtLeast(0.0)
+                val pct = (only.gmpInr / upperPriceInr) * 100.0
+                String.format(Locale.US, " Calculated Est. Listing: ₹%.0f (%+.1f%%).", est, pct)
+            } else ""
             return String.format(
                 Locale.US,
-                "Latest recorded GMP is ₹%.0f on %s. Additional daily points will plot automatically as InvestorGain posts new updates.",
-                only.gmpInr, only.dateLabel
+                "Latest recorded GMP is ₹%.0f on %s.%s Additional daily points will plot automatically as new updates arrive.",
+                only.gmpInr, only.dateLabel, estSuffix
             )
         }
-        return "Current live GMP: $resolvedGmpText. Day-by-day GMP bars appear automatically once multi-day grey market quotes are published."
+        return "Current GMP: $resolvedGmpText. Day-by-day GMP bars appear automatically once multi-day grey market quotes are published."
     }
 
     private fun parsePeerComparisons(arr: JSONArray?, ipoName: String): List<IpoPeerMetricRow> {
@@ -1887,7 +2090,7 @@ class FinancialIntelligenceRepository(
                 )
             }
         }
-        if (result.size < 4 && debtNote.contains("low", true) || debtNote.contains("debt-free", true) || debtNote.contains("zero debt", true)) {
+        if (result.size < 4 && (debtNote.contains("low", true) || debtNote.contains("debt-free", true) || debtNote.contains("zero debt", true))) {
             if (result.none { it.label.contains("debt", true) }) {
                 result.add(
                     FinancialHealthTag(
@@ -1919,7 +2122,8 @@ class FinancialIntelligenceRepository(
         forceRefresh: Boolean = false
     ): GlobalMarketSnapshot = coroutineScope {
         val todayIso = LiveDataFetcher.todayIstIso()
-        val cacheKey = "global_btc_${todayIso}_${model.modelId}"
+        val effectiveModel = resolveEffectiveModel(model)
+        val cacheKey = "global_btc_${todayIso}_${effectiveModel.modelId}"
         cache.get<GlobalMarketSnapshot>(cacheKey, forceRefresh)?.let { return@coroutineScope it }
 
         val indicesDeferred = async {
@@ -1995,7 +2199,7 @@ class FinancialIntelligenceRepository(
             )
         }
 
-        if (macroRss.isEmpty() && btcMetrics.newsItems.isEmpty() && !model.usesGeminiSearch) {
+        if (macroRss.isEmpty()) {
             return GlobalEnrichResult(defaultMacro, btcMetrics, false)
         }
 
@@ -2029,7 +2233,8 @@ class FinancialIntelligenceRepository(
         val unified = completeIntelligenceJson(
             systemPrompt = "You are ProfitEarn's global macro and crypto desk. Ground impacts in live Google Search and the provided headlines. Return strictly valid JSON.",
             userPrompt = prompt,
-            model = model
+            model = model,
+            maxTokens = 1600
         ).getOrNull() ?: return GlobalEnrichResult(defaultMacro, btcMetrics, false)
 
         val json = unified.json
@@ -2098,7 +2303,8 @@ class FinancialIntelligenceRepository(
         forceRefresh: Boolean = false
     ): FallingStocksSnapshot = coroutineScope {
         val todayIso = LiveDataFetcher.todayIstIso()
-        val cacheKey = "falling_stocks_${todayIso}_${model.modelId}"
+        val effectiveModel = resolveEffectiveModel(model)
+        val cacheKey = "falling_stocks_${todayIso}_${effectiveModel.modelId}"
         cache.get<FallingStocksSnapshot>(cacheKey, forceRefresh)?.let { return@coroutineScope it }
 
         val indianQuotesDeferred = async {
@@ -2252,7 +2458,8 @@ class FinancialIntelligenceRepository(
         val unified = completeIntelligenceJson(
             systemPrompt = "You are ProfitEarn's equity sell-off & catalyst analyst. Use live Google Search to verify breaking stock catalysts. Return strictly valid JSON.",
             userPrompt = prompt,
-            model = model
+            model = model,
+            maxTokens = 1800
         ).getOrNull() ?: return FallingEnrichResult(fallbackReports(), false)
 
         val arr = unified.json.optJSONArray("stocks") ?: return FallingEnrichResult(fallbackReports(), false)
@@ -2303,7 +2510,8 @@ class FinancialIntelligenceRepository(
         forceRefresh: Boolean = false
     ): FiiDiiRadarSnapshot = coroutineScope {
         val todayIso = LiveDataFetcher.todayIstIso()
-        val cacheKey = "fii_dii_live_${todayIso}_${model.modelId}"
+        val effectiveModel = resolveEffectiveModel(model)
+        val cacheKey = "fii_dii_live_${todayIso}_${effectiveModel.modelId}"
         cache.get<FiiDiiRadarSnapshot>(cacheKey, forceRefresh)?.let { return@coroutineScope it }
 
         val liveTableDeferred = async {
@@ -2609,7 +2817,8 @@ class FinancialIntelligenceRepository(
             )
         }
 
-        if (rssHeadlines.isEmpty() && liveData.dailyRows.isEmpty() && !model.usesGeminiSearch) {
+        val effectiveModel = resolveEffectiveModel(model)
+        if (rssHeadlines.isEmpty() && liveData.dailyRows.isEmpty() && !effectiveModel.usesGeminiSearch) {
             return directFallbackSnapshot()
         }
 
@@ -2655,7 +2864,8 @@ class FinancialIntelligenceRepository(
             systemPrompt = "Return strictly valid JSON. Use live Google Search to verify Indian FII/DII sector flows and bulk deals. Never fabricate FII/DII crore numbers if absent.",
             userPrompt = prompt,
             model = model,
-            temperature = 0.15
+            temperature = 0.15,
+            maxTokens = 1800
         ).getOrNull() ?: return directFallbackSnapshot()
 
         val json = unified.json
@@ -2845,7 +3055,7 @@ class FinancialIntelligenceRepository(
     ): Flow<GeminiStreamEvent> {
         val todayDisplay = LiveDataFetcher.todayIstDisplay()
         val todayIso = LiveDataFetcher.todayIstIso()
-        val useOpenRouterForCopilot = openRouterClient.hasValidApiKey()
+        val effectiveModel = resolveEffectiveModel(model)
         val systemPrompt = """
             TODAY'S LIVE DATE IS: $todayDisplay ($todayIso IST).
             You are ProfitEarn Copilot, a clear, friendly institutional Indian IPO, Dividend, and Global Market research analyst.
@@ -2860,15 +3070,29 @@ class FinancialIntelligenceRepository(
             $systemContext
         """.trimIndent()
 
-        // Always route Copilot through OpenRouter $0 free-tier models when configured so Gemini quota limits never block Copilot chat
-        if (useOpenRouterForCopilot) {
-            val openRouterModel = if (model.usesGeminiSearch) FreeLlmModel.OPENROUTER_FREE else model
+        if (openRouterClient.hasValidApiKey()) {
             val fullMessages = buildList {
                 add(OpenRouterChatMessage(role = "system", content = systemPrompt))
                 addAll(history)
             }
-            return openRouterClient.streamChat(fullMessages, openRouterModel)
-                .map { delta -> GeminiStreamEvent.TextDelta(delta) }
+            var emittedAny = false
+            return openRouterClient.streamChat(fullMessages, effectiveModel)
+                .onEach { if (it.isNotEmpty()) emittedAny = true }
+                .map<String, GeminiStreamEvent> { delta -> GeminiStreamEvent.TextDelta(delta) }
+                .catch { error ->
+                    if (error is CancellationException) throw error
+                    if (!emittedAny) {
+                        Log.w("FinancialRepo", "OpenRouter Copilot failed; falling back to Gemini: ${error.message}")
+                        emitAll(
+                            geminiSearchClient.streamGroundedChat(
+                                systemPrompt = systemPrompt,
+                                history = history
+                            )
+                        )
+                    } else {
+                        throw error
+                    }
+                }
         }
 
         return geminiSearchClient.streamGroundedChat(

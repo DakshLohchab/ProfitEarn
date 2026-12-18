@@ -5,15 +5,15 @@ enum class FreeLlmModel(
     val shortLabel: String,
     val providerLabel: String
 ) {
-    GEMINI_SEARCH(
-        modelId = "gemini-4-hydrogen",
-        shortLabel = "Gemini Search",
-        providerLabel = "Gemini 4 Hydrogen + Google Search"
-    ),
     OPENROUTER_FREE(
         modelId = "openrouter/free",
         shortLabel = "Auto Free",
-        providerLabel = "OpenRouter Free Router ($0)"
+        providerLabel = "OpenRouter Free Router ($0 Fast)"
+    ),
+    NEMOTRON_LIGHTNING(
+        modelId = "nvidia/nemotron-3.5-lightning:free",
+        shortLabel = "Nemotron Fast",
+        providerLabel = "NVIDIA Nemotron 3.5 Lightning (:free)"
     ),
     GEMMA_4_31B(
         modelId = "google/gemma-4-31b-it:free",
@@ -25,10 +25,10 @@ enum class FreeLlmModel(
         shortLabel = "Nemotron Ultra",
         providerLabel = "NVIDIA Nemotron 3 Ultra (:free)"
     ),
-    NEMOTRON_LIGHTNING(
-        modelId = "nvidia/nemotron-3.5-lightning:free",
-        shortLabel = "Nemotron Fast",
-        providerLabel = "NVIDIA Nemotron 3.5 Lightning (:free)"
+    GEMINI_SEARCH(
+        modelId = "gemini-4-hydrogen",
+        shortLabel = "Gemini Backup",
+        providerLabel = "Gemini 4 Hydrogen (Fallback)"
     );
 
     val usesGeminiSearch: Boolean
@@ -37,13 +37,13 @@ enum class FreeLlmModel(
     companion object {
         val FALLBACK_CHAIN: List<String> = listOf(
             "openrouter/free",
+            "nvidia/nemotron-3.5-lightning:free",
             "google/gemma-4-31b-it:free",
-            "nvidia/nemotron-3-ultra-550b-a55b:free",
-            "nvidia/nemotron-3.5-lightning:free"
+            "nvidia/nemotron-3-ultra-550b-a55b:free"
         )
 
         fun fromId(id: String): FreeLlmModel =
-            entries.firstOrNull { it.modelId == id } ?: GEMINI_SEARCH
+            entries.firstOrNull { it.modelId == id } ?: OPENROUTER_FREE
 
         fun isAllowedOpenRouterFreeModel(modelId: String): Boolean =
             modelId == "openrouter/free" ||
@@ -120,7 +120,12 @@ data class IpoIssue(
     val gmpPercentEstimate: Double,
     val quickVerdict: String,
     val detailUrl: String = "",
-    val citations: List<NewsCitation> = emptyList()
+    val citations: List<NewsCitation> = emptyList(),
+    val lowerPriceInr: Double = 0.0,
+    val gmpInr: Double? = null,
+    val estimatedListingPriceInr: Double? = null,
+    val estimatedListingRangeText: String = "",
+    val estimatedLotGainInr: Double? = null
 )
 
 data class FundamentalScorecard(
@@ -220,7 +225,13 @@ data class IpoDeepDiveVerdict(
     val googleSearchGrounded: Boolean = false,
     val modelUsed: String,
     val aiGrounded: Boolean,
-    val updatedAtMs: Long = System.currentTimeMillis()
+    val updatedAtMs: Long = System.currentTimeMillis(),
+    val priceBandInr: String = "TBA",
+    val lowerPriceInr: Double = 0.0,
+    val gmpInr: Double? = null,
+    val estimatedListingPriceInr: Double? = null,
+    val estimatedLotGainInr: Double? = null,
+    val gmpCalculationFormula: String = ""
 )
 
 data class MacroNewsItem(

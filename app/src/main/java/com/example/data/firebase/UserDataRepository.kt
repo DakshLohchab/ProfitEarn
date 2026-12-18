@@ -408,7 +408,11 @@ class UserDataRepository(
                 .collection("copilot_threads").document(threadId)
             docPath = threadRef.path
             val messages = threadRef.collection("messages").get().await()
-            messages.documents.forEach { it.reference.delete().await() }
+            messages.documents.chunked(450).forEach { chunk ->
+                val batch = db.batch()
+                chunk.forEach { doc -> batch.delete(doc.reference) }
+                batch.commit().await()
+            }
             threadRef.delete().await()
             Result.success(Unit)
         } catch (e: CancellationException) {

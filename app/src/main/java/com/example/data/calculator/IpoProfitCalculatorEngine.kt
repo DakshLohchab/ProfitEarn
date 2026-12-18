@@ -180,7 +180,13 @@ object IpoProfitCalculatorEngine {
     }
 
     fun deriveExpectedListingPrice(issue: IpoIssue): Double {
+        if (issue.estimatedListingPriceInr != null && issue.estimatedListingPriceInr > 0.0) {
+            return (issue.estimatedListingPriceInr * 100.0).roundToLong() / 100.0
+        }
         if (issue.upperPriceInr <= 0.0) return 0.0
+        if (issue.gmpInr != null && issue.gmpInr.isFinite()) {
+            return ((issue.upperPriceInr + issue.gmpInr).coerceAtLeast(0.0) * 100.0).roundToLong() / 100.0
+        }
         val gmpPct = issue.gmpPercentEstimate
         return if (gmpPct.isFinite() && gmpPct != 0.0) {
             ((issue.upperPriceInr * (1.0 + gmpPct / 100.0)) * 100.0).roundToLong() / 100.0

@@ -46,7 +46,6 @@ import androidx.compose.material3.Text
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.DisposableEffect
 import androidx.compose.runtime.LaunchedEffect
-import androidx.compose.runtime.SideEffect
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.key
 import androidx.compose.runtime.mutableStateOf
@@ -155,7 +154,7 @@ private fun ProfitEarnRoot(
     val isDarkTheme by themePrefs.isDarkThemeFlow.collectAsStateWithLifecycle(initialValue = true)
 
     // Seamlessly sync Android status bar & navigation bar icon contrast with active financial theme
-    SideEffect {
+    DisposableEffect(isDarkTheme) {
         val activity = context as? ComponentActivity
         if (activity != null) {
             val transparent = android.graphics.Color.TRANSPARENT
@@ -175,6 +174,7 @@ private fun ProfitEarnRoot(
             insetsController.isAppearanceLightStatusBars = !isDarkTheme
             insetsController.isAppearanceLightNavigationBars = !isDarkTheme
         }
+        onDispose {}
     }
 
     var currentUser by remember { mutableStateOf(Firebase.auth.currentUser) }
@@ -549,7 +549,22 @@ private fun ProfitEarnAuthenticatedApp(
             onSaveVerdict = { verdict -> viewModel.saveDeepDiveVerdict(verdict) },
             onOpenLotCalculator = { verdict, issue ->
                 viewModel.closeIpoDeepDive()
-                calculatorInitialIpo = issue ?: IpoIssue(
+                val bestUpper = verdict.upperPriceInr.takeIf { it > 0.0 } ?: issue?.upperPriceInr ?: 0.0
+                val bestLower = verdict.lowerPriceInr.takeIf { it > 0.0 } ?: issue?.lowerPriceInr ?: bestUpper
+                val bestLot = verdict.lotSize.takeIf { it > 0 } ?: issue?.lotSize ?: 0
+                val bestBand = verdict.priceBandInr.takeIf { it.isNotBlank() && it != "TBA" }
+                    ?: issue?.priceBandInr
+                    ?: "TBA"
+                calculatorInitialIpo = issue?.copy(
+                    priceBandInr = bestBand,
+                    lowerPriceInr = bestLower,
+                    upperPriceInr = bestUpper,
+                    lotSize = bestLot,
+                    gmpInr = verdict.gmpInr ?: issue.gmpInr,
+                    gmpPercentEstimate = verdict.gmpPercentEstimate.takeIf { it != 0.0 } ?: issue.gmpPercentEstimate,
+                    estimatedListingPriceInr = verdict.estimatedListingPriceInr ?: issue.estimatedListingPriceInr,
+                    estimatedLotGainInr = verdict.estimatedLotGainInr ?: issue.estimatedLotGainInr
+                ) ?: IpoIssue(
                     id = verdict.ipoName,
                     companyName = verdict.ipoName,
                     sector = "IPO",
@@ -557,9 +572,9 @@ private fun ProfitEarnAuthenticatedApp(
                     status = com.example.data.model.IpoStatus.OPEN,
                     openDate = "",
                     closeDate = "",
-                    priceBandInr = verdict.projectedListingPriceRange,
-                    upperPriceInr = verdict.upperPriceInr,
-                    lotSize = verdict.lotSize,
+                    priceBandInr = bestBand,
+                    upperPriceInr = bestUpper,
+                    lotSize = bestLot,
                     minRetailInvestmentInr = "",
                     issueSizeSummary = "",
                     freshVsOfs = "",
@@ -569,7 +584,12 @@ private fun ProfitEarnAuthenticatedApp(
                     totalSub = "",
                     gmpRupeesText = verdict.expectedGainPercentRange,
                     gmpPercentEstimate = verdict.gmpPercentEstimate,
-                    quickVerdict = verdict.overallVerdict
+                    quickVerdict = verdict.overallVerdict,
+                    lowerPriceInr = bestLower,
+                    gmpInr = verdict.gmpInr,
+                    estimatedListingPriceInr = verdict.estimatedListingPriceInr,
+                    estimatedListingRangeText = verdict.projectedListingPriceRange,
+                    estimatedLotGainInr = verdict.estimatedLotGainInr
                 )
                 showProfitCalculatorSheet = true
             }

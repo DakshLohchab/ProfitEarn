@@ -21,6 +21,7 @@ import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.layout.width
 import androidx.compose.foundation.lazy.LazyColumn
 import androidx.compose.foundation.lazy.items
+import androidx.compose.foundation.lazy.itemsIndexed
 import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.foundation.text.KeyboardOptions
@@ -104,6 +105,32 @@ fun DividendTrackerScreen(
     val successSnap = (dividendState as? UiState.Success)?.data
     val updatedAt = successSnap?.updatedAtMs
     val todayLabel = successSnap?.todayIstDisplay?.takeIf { it.isNotBlank() }
+    val dividendItems = successSnap?.items.orEmpty()
+    val filteredDividends = remember(dividendItems, searchQuery, selectedFilter, selectedSort) {
+        val trimmedQuery = searchQuery.trim()
+        dividendItems
+            .filter { item ->
+                val matchesQuery = trimmedQuery.isBlank() ||
+                    item.symbol.contains(trimmedQuery, ignoreCase = true) ||
+                    item.companyName.contains(trimmedQuery, ignoreCase = true)
+                val matchesFilter = when (selectedFilter) {
+                    DividendFilter.ALL -> true
+                    DividendFilter.THIS_WEEK -> item.daysUntilExDate <= 7
+                    DividendFilter.HIGH_YIELD -> item.displayYieldPercent >= 3.0
+                    DividendFilter.INTERIM -> item.dividendType.equals("Interim", ignoreCase = true)
+                    DividendFilter.FINAL -> item.dividendType.equals("Final", ignoreCase = true)
+                }
+                matchesQuery && matchesFilter
+            }
+            .let { list ->
+                when (selectedSort) {
+                    DividendSortMode.SOONEST_EX_DATE ->
+                        list.sortedWith(compareBy<DividendStockItem> { it.daysUntilExDate }.thenByDescending { it.displayYieldPercent })
+                    DividendSortMode.HIGHEST_YIELD ->
+                        list.sortedWith(compareByDescending<DividendStockItem> { it.displayYieldPercent }.thenBy { it.daysUntilExDate })
+                }
+            }
+    }
 
     LazyColumn(
         modifier = Modifier
@@ -393,28 +420,7 @@ fun DividendTrackerScreen(
                     }
                 }
 
-                val filtered = allItems
-                    .filter { item ->
-                        val matchesQuery = searchQuery.isBlank() ||
-                            item.symbol.contains(searchQuery.trim(), ignoreCase = true) ||
-                            item.companyName.contains(searchQuery.trim(), ignoreCase = true)
-                        val matchesFilter = when (selectedFilter) {
-                            DividendFilter.ALL -> true
-                            DividendFilter.THIS_WEEK -> item.daysUntilExDate <= 7
-                            DividendFilter.HIGH_YIELD -> item.displayYieldPercent >= 3.0
-                            DividendFilter.INTERIM -> item.dividendType.equals("Interim", ignoreCase = true)
-                            DividendFilter.FINAL -> item.dividendType.equals("Final", ignoreCase = true)
-                        }
-                        matchesQuery && matchesFilter
-                    }
-                    .let { list ->
-                        when (selectedSort) {
-                            DividendSortMode.SOONEST_EX_DATE ->
-                                list.sortedWith(compareBy<DividendStockItem> { it.daysUntilExDate }.thenByDescending { it.displayYieldPercent })
-                            DividendSortMode.HIGHEST_YIELD ->
-                                list.sortedWith(compareByDescending<DividendStockItem> { it.displayYieldPercent }.thenBy { it.daysUntilExDate })
-                        }
-                    }
+                val filtered = filteredDividends
 
                 if (filtered.isEmpty()) {
                     item {
@@ -475,7 +481,10 @@ fun DividendTrackerScreen(
                             color = MaterialTheme.colorScheme.onSurface
                         )
                     }
-                    items(snap.newsHeadlines.take(6), key = { it.url }) { cite ->
+                    itemsIndexed(
+                        items = snap.newsHeadlines.distinctBy { it.url }.take(6),
+                        key = { idx, item -> "${idx}_${item.url}" }
+                    ) { _, cite ->
                         Surface(
                             shape = RoundedCornerShape(12.dp),
                             color = extended.elevatedCard,
@@ -1016,7 +1025,8 @@ private fun DividendIncomeCalculatorSheet(
 }
 
 private fun formatCountdown(daysUntil: Int): String = when {
-    daysUntil <= 0 -> "EX-DATE TODAY"
+    daysUntil < 0 -> "EX-DATE PASSED"
+    daysUntil == 0 -> "EX-DATE TODAY"
     daysUntil == 1 -> "TOMORROW"
     else -> "IN ${daysUntil}D"
 }

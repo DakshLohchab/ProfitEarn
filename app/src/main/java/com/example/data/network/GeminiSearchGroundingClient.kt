@@ -249,11 +249,28 @@ class GeminiSearchGroundingClient {
         history: List<OpenRouterChatMessage>
     ): Flow<GeminiStreamEvent> = flow {
         val cleanedHistory = history.filter { it.role != "system" && it.content.isNotBlank() }
-        val latestUserMessage = cleanedHistory.lastOrNull { it.role == "user" }?.content
-            ?: throw IllegalArgumentException("No user message provided for Copilot.")
-        val priorTurns = cleanedHistory.dropLast(1).map { msg ->
+        val lastUserIdx = cleanedHistory.indexOfLast { it.role == "user" }
+        if (lastUserIdx == -1) {
+            throw IllegalArgumentException("No user message provided for Copilot.")
+        }
+        val latestUserMessage = cleanedHistory[lastUserIdx].content
+
+        val normalizedTurns = mutableListOf<Pair<String, String>>()
+        for (msg in cleanedHistory.take(lastUserIdx)) {
             val geminiRole = if (msg.role == "assistant" || msg.role == "model") "model" else "user"
-            content(geminiRole) { text(msg.content) }
+            if (normalizedTurns.isEmpty() && geminiRole != "user") {
+                continue
+            }
+            if (normalizedTurns.lastOrNull()?.first == geminiRole) {
+                continue
+            }
+            normalizedTurns.add(geminiRole to msg.content)
+        }
+        if (normalizedTurns.lastOrNull()?.first == "user") {
+            normalizedTurns.removeAt(normalizedTurns.lastIndex)
+        }
+        val priorTurns = normalizedTurns.map { (role, text) ->
+            content(role) { text(text) }
         }
 
         val primary = createGroundedModel(

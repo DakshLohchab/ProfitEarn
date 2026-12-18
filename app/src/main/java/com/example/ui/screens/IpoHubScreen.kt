@@ -61,6 +61,7 @@ import androidx.compose.ui.text.input.ImeAction
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
+import com.example.data.calculator.IpoPricingMath
 import com.example.data.model.IpoDeepDiveVerdict
 import com.example.data.model.IpoFeedSnapshot
 import com.example.data.model.IpoIssue
@@ -639,6 +640,17 @@ private fun IpoIssueCard(
                 }
             }
 
+            val cardMath = remember(issue) {
+                IpoPricingMath.calculateGmpAndListingMath(
+                    lowerPriceInr = issue.lowerPriceInr,
+                    upperPriceInr = issue.upperPriceInr,
+                    lotSize = issue.lotSize,
+                    rawGmpInr = issue.gmpInr ?: IpoPricingMath.extractSignedRupeeNumber(issue.gmpRupeesText),
+                    rawGmpPct = issue.gmpPercentEstimate.takeIf { it != 0.0 },
+                    rawEstListingInr = issue.estimatedListingPriceInr
+                )
+            }
+
             // Verdict & GMP strip
             Row(
                 modifier = Modifier.fillMaxWidth(),
@@ -646,14 +658,15 @@ private fun IpoIssueCard(
                 verticalAlignment = Alignment.CenterVertically
             ) {
                 VerdictPill(issue.quickVerdict)
+                val gmpPositive = (cardMath.gmpPercent ?: issue.gmpPercentEstimate) >= 0.0
                 Surface(
                     shape = RoundedCornerShape(8.dp),
-                    color = if (issue.gmpPercentEstimate >= 0) extended.bullishContainer.copy(alpha = 0.55f) else extended.bearishContainer.copy(alpha = 0.55f)
+                    color = if (gmpPositive) extended.bullishContainer.copy(alpha = 0.55f) else extended.bearishContainer.copy(alpha = 0.55f)
                 ) {
                     Text(
-                        text = "GMP: ${issue.gmpRupeesText}",
+                        text = "GMP: ${cardMath.gmpDisplay.takeIf { it != "Awaiting GMP" } ?: issue.gmpRupeesText}",
                         style = TabularMonoStyle.copy(fontSize = 11.sp, fontWeight = FontWeight.Bold),
-                        color = if (issue.gmpPercentEstimate >= 0) extended.bullish else extended.bearish,
+                        color = if (gmpPositive) extended.bullish else extended.bearish,
                         modifier = Modifier.padding(horizontal = 8.dp, vertical = 4.dp)
                     )
                 }
@@ -664,25 +677,76 @@ private fun IpoIssueCard(
                 modifier = Modifier.fillMaxWidth(),
                 horizontalArrangement = Arrangement.spacedBy(8.dp)
             ) {
-                MetricCell("Price Band", issue.priceBandInr, Modifier.weight(1f))
-                MetricCell("Lot / Min Retail", "${if (issue.lotSize > 0) "${issue.lotSize} sh" else "—"} • ${issue.minRetailInvestmentInr}", Modifier.weight(1.2f))
+                MetricCell(
+                    "Price Band",
+                    cardMath.priceBandDisplay.takeIf { it != "TBA" } ?: issue.priceBandInr,
+                    Modifier.weight(1f)
+                )
+                MetricCell(
+                    "Lot / Min Retail",
+                    "${if (issue.lotSize > 0) "${issue.lotSize} sh" else "—"} • ${cardMath.minRetailDisplay.takeIf { it != "TBA" } ?: issue.minRetailInvestmentInr}",
+                    Modifier.weight(1.2f)
+                )
                 MetricCell("Issue Size", issue.issueSizeSummary, Modifier.weight(0.9f))
             }
 
-            val detailSummary = if (
-                issue.freshVsOfs.startsWith("Est. Listing", ignoreCase = true) ||
-                issue.freshVsOfs.startsWith("Tap card", ignoreCase = true) ||
-                issue.freshVsOfs.startsWith("Filed with", ignoreCase = true)
-            ) {
-                issue.freshVsOfs
+            if (cardMath.estListingUpperInr != null && cardMath.upperPriceInr > 0.0) {
+                val gainPositive = (cardMath.gmpInr ?: 0.0) >= 0.0
+                val estAccent = if (gainPositive) extended.bullish else extended.bearish
+                val estBg = if (gainPositive) extended.bullishContainer else extended.bearishContainer
+                Surface(
+                    shape = RoundedCornerShape(10.dp),
+                    color = estBg.copy(alpha = 0.38f),
+                    border = BorderStroke(1.dp, estAccent.copy(alpha = 0.32f)),
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .testTag("ipo_calc_listing_strip_${issue.id}")
+                ) {
+                    Column(
+                        modifier = Modifier.padding(horizontal = 10.dp, vertical = 8.dp),
+                        verticalArrangement = Arrangement.spacedBy(2.dp)
+                    ) {
+                        Row(
+                            modifier = Modifier.fillMaxWidth(),
+                            horizontalArrangement = Arrangement.SpaceBetween,
+                            verticalAlignment = Alignment.CenterVertically
+                        ) {
+                            Text(
+                                text = "Est. Listing: ${cardMath.estListingDisplay}",
+                                style = TabularMonoStyle.copy(fontSize = 12.sp, fontWeight = FontWeight.Bold),
+                                color = MaterialTheme.colorScheme.onSurface
+                            )
+                            Text(
+                                text = cardMath.listingGainSummary,
+                                style = TabularMonoStyle.copy(fontSize = 11.5.sp, fontWeight = FontWeight.Bold),
+                                color = estAccent,
+                                maxLines = 1,
+                                overflow = TextOverflow.Ellipsis
+                            )
+                        }
+                        Text(
+                            text = "App-calculated from Band (${cardMath.priceBandDisplay}) + GMP",
+                            style = MaterialTheme.typography.labelSmall,
+                            color = MaterialTheme.colorScheme.onSurfaceVariant
+                        )
+                    }
+                }
             } else {
-                "Issue Details: ${issue.freshVsOfs}"
+                val detailSummary = if (
+                    issue.freshVsOfs.startsWith("Est. Listing", ignoreCase = true) ||
+                    issue.freshVsOfs.startsWith("Tap card", ignoreCase = true) ||
+                    issue.freshVsOfs.startsWith("Filed with", ignoreCase = true)
+                ) {
+                    issue.freshVsOfs
+                } else {
+                    "Issue Details: ${issue.freshVsOfs}"
+                }
+                Text(
+                    text = detailSummary,
+                    style = MaterialTheme.typography.bodySmall,
+                    color = MaterialTheme.colorScheme.onSurfaceVariant
+                )
             }
-            Text(
-                text = detailSummary,
-                style = MaterialTheme.typography.bodySmall,
-                color = MaterialTheme.colorScheme.onSurfaceVariant
-            )
 
             // Live Subscription Multiples Row
             Surface(
@@ -904,16 +968,39 @@ fun IpoDeepDiveModal(
                         note = v.peerComparisonNote
                     )
 
-                    // Listing Gain Analysis & Estimator
+                    // Listing Gain Analysis & App-Calculated Band/GMP Estimator
+                    val listingMath = remember(v, issueContext) {
+                        val effectiveUpper = v.upperPriceInr.takeIf { it > 0.0 } ?: issueContext?.upperPriceInr ?: 0.0
+                        val effectiveLower = v.lowerPriceInr.takeIf { it > 0.0 }
+                            ?: issueContext?.lowerPriceInr?.takeIf { it > 0.0 }
+                            ?: effectiveUpper
+                        val effectiveLot = v.lotSize.takeIf { it > 0 } ?: issueContext?.lotSize ?: 0
+                        val effectiveRawGmp = v.gmpInr
+                            ?: issueContext?.gmpInr
+                            ?: v.gmpDailyTrend.lastOrNull()?.gmpInr
+                            ?: IpoPricingMath.extractSignedRupeeNumber(issueContext?.gmpRupeesText)
+                        val effectivePct = v.gmpPercentEstimate.takeIf { it != 0.0 }
+                            ?: issueContext?.gmpPercentEstimate?.takeIf { it != 0.0 }
+                        IpoPricingMath.calculateGmpAndListingMath(
+                            lowerPriceInr = effectiveLower,
+                            upperPriceInr = effectiveUpper,
+                            lotSize = effectiveLot,
+                            rawGmpInr = effectiveRawGmp,
+                            rawGmpPct = effectivePct,
+                            rawEstListingInr = v.estimatedListingPriceInr ?: issueContext?.estimatedListingPriceInr
+                        )
+                    }
                     Card(
                         shape = RoundedCornerShape(16.dp),
                         colors = CardDefaults.cardColors(containerColor = extended.elevatedCard),
                         border = BorderStroke(1.dp, extended.cardBorder),
-                        modifier = Modifier.fillMaxWidth()
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .testTag("ipo_deep_dive_listing_card")
                     ) {
                         Column(
                             modifier = Modifier.padding(14.dp),
-                            verticalArrangement = Arrangement.spacedBy(8.dp)
+                            verticalArrangement = Arrangement.spacedBy(10.dp)
                         ) {
                             Row(
                                 modifier = Modifier.fillMaxWidth(),
@@ -931,8 +1018,48 @@ fun IpoDeepDiveModal(
                                 modifier = Modifier.fillMaxWidth(),
                                 horizontalArrangement = Arrangement.spacedBy(10.dp)
                             ) {
-                                MetricCell("Projected Listing (₹)", v.projectedListingPriceRange, Modifier.weight(1f))
-                                MetricCell("Expected Gain / Loss", v.expectedGainPercentRange, Modifier.weight(1f))
+                                MetricCell(
+                                    "Usable Price Band",
+                                    v.priceBandInr.takeIf { it.isNotBlank() && it != "TBA" }
+                                        ?: listingMath.priceBandDisplay,
+                                    Modifier.weight(1f)
+                                )
+                                MetricCell(
+                                    "Calculated GMP",
+                                    listingMath.gmpDisplay,
+                                    Modifier.weight(1f)
+                                )
+                            }
+                            Row(
+                                modifier = Modifier.fillMaxWidth(),
+                                horizontalArrangement = Arrangement.spacedBy(10.dp)
+                            ) {
+                                val projDisplay = v.projectedListingPriceRange
+                                    .takeIf { it.isNotBlank() && it != v.priceBandInr && !it.equals("TBA", true) }
+                                    ?: listingMath.estListingDisplay
+                                val gainDisplay = if (listingMath.gmpPercent != null || listingMath.gmpInr != null) {
+                                    listingMath.listingGainSummary
+                                } else {
+                                    v.expectedGainPercentRange.ifBlank { listingMath.listingGainSummary }
+                                }
+                                MetricCell("Projected Listing (₹)", projDisplay, Modifier.weight(1f))
+                                MetricCell("Calculated Listing Gain", gainDisplay, Modifier.weight(1f))
+                            }
+                            val formulaNote = v.gmpCalculationFormula.ifBlank { listingMath.mathFormulaExplanation }
+                            if (formulaNote.isNotBlank()) {
+                                Surface(
+                                    shape = RoundedCornerShape(10.dp),
+                                    color = extended.intelligenceContainer.copy(alpha = 0.42f),
+                                    border = BorderStroke(1.dp, extended.intelligence.copy(alpha = 0.35f)),
+                                    modifier = Modifier.fillMaxWidth()
+                                ) {
+                                    Text(
+                                        text = "$formulaNote (Computed directly by ProfitEarn even when portals hide % / Est. Listing under SEBI guidelines.)",
+                                        style = MaterialTheme.typography.labelSmall,
+                                        color = MaterialTheme.colorScheme.onSurface,
+                                        modifier = Modifier.padding(horizontal = 10.dp, vertical = 7.dp)
+                                    )
+                                }
                             }
                             Text(
                                 text = v.gmpAndMomentumNote,

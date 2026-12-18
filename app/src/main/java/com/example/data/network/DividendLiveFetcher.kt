@@ -8,6 +8,8 @@ import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.async
 import kotlinx.coroutines.awaitAll
 import kotlinx.coroutines.coroutineScope
+import kotlinx.coroutines.sync.Semaphore
+import kotlinx.coroutines.sync.withPermit
 import kotlinx.coroutines.withContext
 import kotlinx.coroutines.withTimeoutOrNull
 import okhttp3.Cookie
@@ -195,15 +197,19 @@ class DividendLiveFetcher(
             .take(MAX_ENRICHED_STOCKS)
 
         // Enrich each upcoming dividend stock with live NSE LTP + 12M dividend history via Yahoo Finance
+        val yahooSemaphore = Semaphore(4)
         val enrichedItems = upcomingSorted.map { ev ->
             async(Dispatchers.IO) {
                 val epoch = LiveDataFetcher.isoDateToEpochDay(ev.exDateIso) ?: todayEpochDay
                 val daysUntil = (epoch - todayEpochDay).toInt().coerceAtLeast(0)
 
-                val resolvedSymbol = resolveNseTicker(ev.symbol, ev.companyName)
-                val yahooMetrics = if (resolvedSymbol.isNotBlank()) {
-                    withTimeoutOrNull(6_000L) { fetchYahooDividendMetrics(resolvedSymbol) }
-                } else null
+                val (resolvedSymbol, yahooMetrics) = yahooSemaphore.withPermit {
+                    val sym = resolveNseTicker(ev.symbol, ev.companyName)
+                    val metrics = if (sym.isNotBlank()) {
+                        withTimeoutOrNull(6_000L) { fetchYahooDividendMetrics(sym) }
+                    } else null
+                    sym to metrics
+                }
 
                 val ltp = yahooMetrics?.currentPriceInr ?: 0.0
                 val changePct = yahooMetrics?.changePercent ?: 0.0
@@ -484,66 +490,108 @@ class DividendLiveFetcher(
         refYear: Int
     ): List<RawDividendEvent> {
         val out = mutableListOf<RawDividendEvent>()
+        val tableRegex = Regex("<table[^>]*>(.*?)</table>", setOf(RegexOption.DOT_MATCHES_ALL, RegexOption.IGNORE_CASE))
         val rowRegex = Regex("<tr[^>]*>(.*?)</tr>", setOf(RegexOption.DOT_MATCHES_ALL, RegexOption.IGNORE_CASE))
         val cellRegex = Regex("<t[dh][^>]*>(.*?)</t[dh]>", setOf(RegexOption.DOT_MATCHES_ALL, RegexOption.IGNORE_CASE))
 
-        for (rowMatch in rowRegex.findAll(html)) {
-            val cells = cellRegex.findAll(rowMatch.groupValues[1])
-                .map { stripHtml(it.groupValues[1]) }
-                .filter { it.isNotBlank() }
-                .toList()
-            if (cells.size < 4) continue
-            val headerCheck = cells.joinToString(" ").lowercase(Locale.US)
-            if (headerCheck.contains("company name") && headerCheck.contains("ex-date")) continue
+        val tableBlocks = tableRegex.findAll(html).map { it.groupValues[1] }.toList().ifEmpty { listOf(html) }
 
-            val company = cells[0].trim()
-            if (company.length < 2 || company.all { it.isDigit() }) continue
+        for (tableHtml in tableBlocks) {
+            var amountColIdx = -1
+            var pctColIdx = -1
 
-            // Find first valid date cell that looks like an ex-dividend date (usually later columns in Moneycontrol)
-            val parsedDates = cells.mapIndexedNotNull { idx, c ->
-                val iso = LiveDataFetcher.parseFlexibleIndianDateToIso(c, refYear)
-                if (iso != null) idx to iso else null
-            }
-            if (parsedDates.isEmpty()) continue
-            // Ex-Date is typically the last or second-to-last date column after announcement date
-            val exDateIso = parsedDates.last().second
+            for (rowMatch in rowRegex.findAll(tableHtml)) {
+                val rawRowHtml = rowMatch.groupValues[1]
+                val rawCells = cellRegex.findAll(rawRowHtml)
+                    .map { stripHtml(it.groupValues[1]) }
+                    .toList()
+                val cells = rawCells.filter { it.isNotBlank() }
+                if (cells.size < 4) continue
 
-            val typeCell = cells.firstOrNull {
-                it.contains("interim", true) || it.contains("final", true) || it.contains("special", true)
-            } ?: "Dividend"
+                val headerCheck = rawCells.joinToString(" ").lowercase(Locale.US)
+                val isHeaderRow = rawRowHtml.contains("<th", ignoreCase = true) ||
+                    (headerCheck.contains("company") &&
+                        (headerCheck.contains("ex-date") ||
+                            headerCheck.contains("ex-dividend") ||
+                            headerCheck.contains("dividend") ||
+                            headerCheck.contains("amount") ||
+                            headerCheck.contains("%")))
 
-            // Parse ₹ dividend amount from cells (avoid picking % value directly if ₹ is present)
-            var amountInr = 0.0
-            for (c in cells.drop(1)) {
-                if (c.contains("%")) continue
-                val amt = extractDividendRupees(c, 0.0)
-                if (amt > 0.0 && amt < 5000.0) {
-                    amountInr = amt
-                    break
+                if (isHeaderRow) {
+                    amountColIdx = -1
+                    pctColIdx = -1
+                    rawCells.forEachIndexed { idx, hRaw ->
+                        val h = hRaw.lowercase(Locale.US)
+                        when {
+                            h.contains("%") || h.contains("percent") -> pctColIdx = idx
+                            h.contains("amount") ||
+                                h.contains("₹") ||
+                                h.contains("rs") ||
+                                h.contains("inr") ||
+                                h.contains("dividend/share") ||
+                                h.contains("per share") -> amountColIdx = idx
+                        }
+                    }
+                    continue
                 }
-            }
 
-            if (amountInr <= 0.0) {
-                // Moneycontrol often shows dividend % on face value; still keep event if ex-date is valid
-                val rawNum = cells.drop(1).firstNotNullOfOrNull { c ->
-                    val cleaned = c.replace(",", "").replace("₹", "").replace("Rs.", "", true).trim()
-                    cleaned.toDoubleOrNull()?.takeIf { it > 0.0 && it <= 500.0 }
-                } ?: 0.0
-                amountInr = rawNum
-            }
+                val company = cells[0].trim()
+                if (company.length < 2 || company.all { it.isDigit() }) continue
 
-            out += RawDividendEvent(
-                symbol = "",
-                companyName = company,
-                dividendType = extractDividendType(typeCell),
-                dividendAmountInr = amountInr,
-                exDateIso = exDateIso,
-                exDateDisplay = formatIsoToDisplay(exDateIso),
-                recordDateDisplay = "TBA",
-                purposeRaw = "$typeCell Dividend",
-                sourceName = sourceName,
-                sourceUrl = sourceUrl
-            )
+                // Find first valid date cell that looks like an ex-dividend date (usually later columns in Moneycontrol)
+                val parsedDates = cells.mapIndexedNotNull { idx, c ->
+                    val iso = LiveDataFetcher.parseFlexibleIndianDateToIso(c, refYear)
+                    if (iso != null) idx to iso else null
+                }
+                if (parsedDates.isEmpty()) continue
+                // Ex-Date is typically the last or second-to-last date column after announcement date
+                val exDateIso = parsedDates.last().second
+
+                val typeCell = cells.firstOrNull {
+                    it.contains("interim", true) || it.contains("final", true) || it.contains("special", true)
+                } ?: "Dividend"
+
+                // Parse ₹ dividend amount only from explicit amount/₹ columns or currency-prefixed cells (never from Dividend (%))
+                var amountInr = 0.0
+                if (amountColIdx in rawCells.indices) {
+                    val amtCell = rawCells[amountColIdx]
+                    if (amtCell.isNotBlank() && !amtCell.contains("%")) {
+                        val explicit = extractDividendRupees(amtCell, 0.0)
+                        val directNum = if (explicit <= 0.0) {
+                            amtCell.replace(",", "").trim().toDoubleOrNull()
+                        } else null
+                        val candidate = if (explicit > 0.0) explicit else (directNum ?: 0.0)
+                        if (candidate > 0.0 && candidate < 5000.0) {
+                            amountInr = candidate
+                        }
+                    }
+                }
+                if (amountInr <= 0.0) {
+                    for (idx in 1 until rawCells.size) {
+                        if (idx == pctColIdx) continue
+                        val c = rawCells[idx]
+                        if (c.isBlank() || c.contains("%")) continue
+                        val amt = extractDividendRupees(c, 0.0)
+                        if (amt > 0.0 && amt < 5000.0) {
+                            amountInr = amt
+                            break
+                        }
+                    }
+                }
+
+                out += RawDividendEvent(
+                    symbol = "",
+                    companyName = company,
+                    dividendType = extractDividendType(typeCell),
+                    dividendAmountInr = amountInr,
+                    exDateIso = exDateIso,
+                    exDateDisplay = formatIsoToDisplay(exDateIso),
+                    recordDateDisplay = "TBA",
+                    purposeRaw = "$typeCell Dividend",
+                    sourceName = sourceName,
+                    sourceUrl = sourceUrl
+                )
+            }
         }
         return out
     }

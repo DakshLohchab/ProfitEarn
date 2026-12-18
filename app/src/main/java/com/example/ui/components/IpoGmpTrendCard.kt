@@ -281,14 +281,22 @@ fun IpoGmpTrendCard(
                         valueColor = MaterialTheme.colorScheme.onSurface,
                         modifier = Modifier.weight(1f)
                     )
-                    val estListing = latest?.estimatedListingInr ?: if (upperPriceInr > 0.0 && latest != null) {
-                        upperPriceInr + latest.gmpInr
+                    val estListing = latest?.estimatedListingInr?.takeIf { it > 0.0 } ?: if (upperPriceInr > 0.0 && latest != null) {
+                        (upperPriceInr + latest.gmpInr).coerceAtLeast(0.0)
                     } else null
                     GmpKpiMiniTile(
                         label = "Est. Listing",
                         value = estListing?.let { "₹${it.roundToInt()}" } ?: "TBA",
                         valueColor = extended.intelligence,
                         modifier = Modifier.weight(1f)
+                    )
+                }
+
+                if (upperPriceInr > 0.0 && latest != null) {
+                    Text(
+                        text = "Mathematically calculated from ₹${upperPriceInr.roundToInt()} cap price + daily GMP ₹",
+                        style = MaterialTheme.typography.labelSmall,
+                        color = MaterialTheme.colorScheme.onSurfaceVariant
                     )
                 }
 
@@ -431,13 +439,19 @@ fun IpoGmpTrendCard(
                         modifier = Modifier.padding(10.dp),
                         verticalArrangement = Arrangement.spacedBy(4.dp)
                     ) {
+                        val inspectedPct = inspected.gmpPercent ?: if (upperPriceInr > 0.0) {
+                            (inspected.gmpInr / upperPriceInr) * 100.0
+                        } else null
+                        val inspectedEst = inspected.estimatedListingInr?.takeIf { it > 0.0 } ?: if (upperPriceInr > 0.0) {
+                            (upperPriceInr + inspected.gmpInr).coerceAtLeast(0.0)
+                        } else null
                         Row(
                             modifier = Modifier.fillMaxWidth(),
                             horizontalArrangement = Arrangement.SpaceBetween,
                             verticalAlignment = Alignment.CenterVertically
                         ) {
                             Text(
-                                text = "${inspected.dateLabel} • GMP ₹${inspected.gmpInr.roundToInt()}${inspected.gmpPercent?.let { String.format(Locale.US, " (%+.1f%%)", it) }.orEmpty()}",
+                                text = "${inspected.dateLabel} • GMP ₹${inspected.gmpInr.roundToInt()}${inspectedPct?.let { String.format(Locale.US, " (%+.1f%%)", it) }.orEmpty()}",
                                 style = TabularMonoStyle.copy(fontWeight = FontWeight.Bold, fontSize = 12.5.sp),
                                 color = MaterialTheme.colorScheme.onSurface
                             )
@@ -447,7 +461,7 @@ fun IpoGmpTrendCard(
                                 color = deltaColor
                             )
                         }
-                        val estText = inspected.estimatedListingInr?.let { "Est. Listing: ₹${it.roundToInt()}" }
+                        val estText = inspectedEst?.let { "Est. Listing: ₹${it.roundToInt()}" }
                         val updText = inspected.lastUpdatedLabel.takeIf { it.isNotBlank() }?.let { "Updated: $it" }
                         val metaLine = listOfNotNull(estText, updText).joinToString("  •  ")
                         if (metaLine.isNotBlank()) {

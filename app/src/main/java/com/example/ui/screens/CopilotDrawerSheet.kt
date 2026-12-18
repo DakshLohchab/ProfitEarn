@@ -134,7 +134,12 @@ fun CopilotDrawerSheet(
     LaunchedEffect(messages.size, streamingText.length, researchStatus) {
         val count = messages.size + (if (isBusy) 1 else 0)
         if (count > 0) {
-            listState.animateScrollToItem((count - 1).coerceAtLeast(0))
+            val lastVisibleIndex = listState.layoutInfo.visibleItemsInfo.lastOrNull()?.index ?: 0
+            val totalItemsCount = listState.layoutInfo.totalItemsCount
+            val isNearBottom = totalItemsCount == 0 || lastVisibleIndex >= (totalItemsCount - 3).coerceAtLeast(0)
+            if (isNearBottom) {
+                listState.animateScrollToItem((count - 1).coerceAtLeast(0))
+            }
         }
     }
 
@@ -178,12 +183,10 @@ fun CopilotDrawerSheet(
                     )
                     Text(
                         text = when {
-                            isOpenRouterConfigured && selectedModel.usesGeminiSearch ->
-                                "$contextLabel • OpenRouter Free ($0)"
-                            isOpenRouterConfigured ->
-                                "$contextLabel • ${selectedModel.shortLabel} via OpenRouter ($0)"
-                            else ->
+                            selectedModel.usesGeminiSearch || !isOpenRouterConfigured ->
                                 "$contextLabel • Gemini 4 + Google Search"
+                            else ->
+                                "$contextLabel • ${selectedModel.shortLabel} via OpenRouter ($0)"
                         },
                         style = MaterialTheme.typography.labelSmall,
                         color = extended.bullish,
@@ -394,12 +397,10 @@ fun CopilotDrawerSheet(
                             isUser = false,
                             content = streamingText.ifBlank {
                                 when {
-                                    isOpenRouterConfigured && selectedModel.usesGeminiSearch ->
-                                        "Synthesizing live market data via OpenRouter Free ($0)…"
-                                    isOpenRouterConfigured ->
-                                        "Synthesizing live market data via ${selectedModel.shortLabel} (OpenRouter $0)…"
-                                    else ->
+                                    selectedModel.usesGeminiSearch || !isOpenRouterConfigured ->
                                         "Searching Google & synthesizing live market data via Gemini 4…"
+                                    else ->
+                                        "Synthesizing live market data via ${selectedModel.shortLabel} (OpenRouter $0)…"
                                 }
                             },
                             isStreaming = true
