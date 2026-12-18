@@ -60,11 +60,11 @@ class OpenRouterClient(
 
     private fun buildModelCandidates(preferred: FreeLlmModel): List<String> {
         val ordered = LinkedHashSet<String>()
-        if (FreeLlmModel.isAllowedFreeModel(preferred.modelId)) {
+        if (FreeLlmModel.isAllowedOpenRouterFreeModel(preferred.modelId)) {
             ordered.add(preferred.modelId)
         }
         FreeLlmModel.FALLBACK_CHAIN.forEach { id ->
-            if (FreeLlmModel.isAllowedFreeModel(id)) {
+            if (FreeLlmModel.isAllowedOpenRouterFreeModel(id)) {
                 ordered.add(id)
             }
         }
@@ -90,7 +90,7 @@ class OpenRouterClient(
         var lastError: Exception = OpenRouterException("All free OpenRouter models failed.")
 
         for (modelId in candidates) {
-            if (!FreeLlmModel.isAllowedFreeModel(modelId)) continue
+            if (!FreeLlmModel.isAllowedOpenRouterFreeModel(modelId)) continue
 
             // Exponential backoff retry for HTTP 429 on each free model
             var backoffMs = 1000L
@@ -191,7 +191,7 @@ class OpenRouterClient(
         var lastError: Exception = OpenRouterException("Unable to stream from OpenRouter free models.")
 
         for (modelId in candidates) {
-            if (!FreeLlmModel.isAllowedFreeModel(modelId)) continue
+            if (!FreeLlmModel.isAllowedOpenRouterFreeModel(modelId)) continue
 
             var backoffMs = 1000L
             for (attempt in 1..2) {
@@ -252,6 +252,13 @@ class OpenRouterClient(
                             if (data.isBlank()) continue
                             try {
                                 val chunk = JSONObject(data)
+                                if (chunk.has("error")) {
+                                    val errObj = chunk.optJSONObject("error")
+                                    val errMsg = errObj?.optString("message", "OpenRouter stream error")
+                                        ?: "OpenRouter stream error"
+                                    lastError = OpenRouterException("OpenRouter ($modelId): $errMsg")
+                                    break
+                                }
                                 val delta = chunk.optJSONArray("choices")
                                     ?.optJSONObject(0)
                                     ?.optJSONObject("delta")
@@ -272,6 +279,18 @@ class OpenRouterClient(
                     break
                 }
             }
+        }
+        // Final safety net: try a standard non-streaming OpenRouter completion if SSE streaming was blocked
+        val nonStreamResult = complete(
+            messages = messages,
+            preferredModel = preferredModel,
+            expectJson = false,
+            temperature = 0.35
+        )
+        val fallbackContent = nonStreamResult.getOrNull()?.content.orEmpty()
+        if (fallbackContent.isNotBlank()) {
+            emit(fallbackContent)
+            return@flow
         }
         throw lastError
     }.flowOn(Dispatchers.IO)

@@ -22,10 +22,12 @@ import com.example.data.model.IpoFeedSnapshot
 import com.example.data.model.IpoIssue
 import com.example.data.model.IpoStatus
 import com.example.data.model.MainTab
+import com.example.data.model.NewsCitation
 import com.example.data.model.SavedIpoVerdict
 import com.example.data.model.TickerQuote
 import com.example.data.model.UiState
 import com.example.data.model.WatchlistItem
+import com.example.data.network.GeminiStreamEvent
 import com.example.data.network.LiveDataFetcher
 import com.example.data.network.OpenRouterChatMessage
 import com.example.data.notifications.AlertScheduler
@@ -67,13 +69,13 @@ class ProfitEarnViewModel(
     }
 
     val isOpenRouterConfigured: Boolean
-        get() = marketRepository.isOpenRouterConfigured()
+        get() = marketRepository.isAiReady(selectedModel.value)
 
     val isDarkTheme: StateFlow<Boolean> = themePreferences.isDarkThemeFlow
         .stateIn(viewModelScope, SharingStarted.WhileSubscribed(STOP_TIMEOUT_MS), true)
 
     val selectedModel: StateFlow<FreeLlmModel> = themePreferences.selectedModelFlow
-        .stateIn(viewModelScope, SharingStarted.WhileSubscribed(STOP_TIMEOUT_MS), FreeLlmModel.OPENROUTER_FREE)
+        .stateIn(viewModelScope, SharingStarted.WhileSubscribed(STOP_TIMEOUT_MS), FreeLlmModel.GEMINI_SEARCH)
 
     private val _activeTab = MutableStateFlow(MainTab.IPO_HUB)
     val activeTab: StateFlow<MainTab> = _activeTab.asStateFlow()
@@ -171,6 +173,12 @@ class ProfitEarnViewModel(
 
     private val _copilotResearchStatus = MutableStateFlow<String?>(null)
     val copilotResearchStatus: StateFlow<String?> = _copilotResearchStatus.asStateFlow()
+
+    private val _copilotSearchQueries = MutableStateFlow<List<String>>(emptyList())
+    val copilotSearchQueries: StateFlow<List<String>> = _copilotSearchQueries.asStateFlow()
+
+    private val _copilotSearchCitations = MutableStateFlow<List<NewsCitation>>(emptyList())
+    val copilotSearchCitations: StateFlow<List<NewsCitation>> = _copilotSearchCitations.asStateFlow()
 
     val alertSettings: StateFlow<AlertSettings> = alertPreferences.settingsFlow
         .stateIn(viewModelScope, SharingStarted.WhileSubscribed(STOP_TIMEOUT_MS), AlertSettings())
@@ -792,30 +800,59 @@ class ProfitEarnViewModel(
                 (if (extraLiveContext.isNotBlank()) "\n\nWORKFLOW LIVE DATA:\n$extraLiveContext" else "")
 
             val buffer = StringBuilder()
+            var latestSearchQueries: List<String> = emptyList()
+            var latestSearchCitations: List<NewsCitation> = emptyList()
+            _copilotSearchQueries.value = emptyList()
+            _copilotSearchCitations.value = emptyList()
             try {
-                marketRepository.streamCopilotResponse(
+                marketRepository.streamCopilotEvents(
                     history = priorMsgs,
                     systemContext = fullContext,
                     model = model
-                ).collect { delta ->
-                    buffer.append(delta)
-                    _streamingAssistantText.value = buffer.toString()
+                ).collect { event ->
+                    when (event) {
+                        is GeminiStreamEvent.TextDelta -> {
+                            buffer.append(event.text)
+                            _streamingAssistantText.value = buffer.toString()
+                        }
+                        is GeminiStreamEvent.GroundingUpdate -> {
+                            latestSearchQueries = event.searchQueries
+                            latestSearchCitations = event.citations
+                            _copilotSearchQueries.value = event.searchQueries
+                            _copilotSearchCitations.value = event.citations
+                        }
+                    }
                 }
 
-                val finalReply = buffer.toString().trim()
+                val baseReply = buffer.toString().trim()
+                val finalReply = if (baseReply.isNotBlank() && latestSearchCitations.isNotEmpty()) {
+                    val sourcesBlock = latestSearchCitations.take(4).joinToString("\n") { c ->
+                        "- **${c.title}** (${c.source.removePrefix("Google Search • ")})"
+                    }
+                    "$baseReply\n\n**Verified Google Search Sources:**\n$sourcesBlock"
+                } else {
+                    baseReply
+                }
+
                 if (finalReply.isNotBlank() && threadId != null) {
+                    val copilotModelLabel = if (isOpenRouterConfigured) {
+                        if (model.usesGeminiSearch) FreeLlmModel.OPENROUTER_FREE.modelId else model.modelId
+                    } else {
+                        "${model.modelId} (Google Search)"
+                    }
                     userDataRepository.appendCopilotMessage(
                         threadId = threadId,
                         role = "assistant",
                         content = finalReply,
                         workflowType = workflowType,
-                        modelUsed = model.modelId
+                        modelUsed = copilotModelLabel
                     )
                 }
             } catch (e: CancellationException) {
                 throw e
             } catch (e: Exception) {
-                _copilotError.value = e.message ?: "Unable to stream response from OpenRouter free tier."
+                Log.e(TAG, "Copilot stream failed", e)
+                _copilotError.value = e.localizedMessage ?: "Unable to stream live market response."
             } finally {
                 _isCopilotStreaming.value = false
                 _streamingAssistantText.value = ""

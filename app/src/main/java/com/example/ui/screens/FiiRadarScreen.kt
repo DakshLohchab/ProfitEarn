@@ -49,6 +49,7 @@ import com.example.data.model.UiState
 import com.example.ui.components.ApiKeyNoticeBanner
 import com.example.ui.components.CitationChipRow
 import com.example.ui.components.DivergingFlowChartCanvas
+import com.example.ui.components.GoogleSearchGroundingCard
 import com.example.ui.components.ModuleHeaderRow
 import com.example.ui.components.SebiDisclaimerFooter
 import com.example.ui.components.VerdictPill
@@ -175,6 +176,16 @@ fun FiiRadarScreen(
                 val snap = fiiState.data
                 val activePeriod = snap.periods.firstOrNull { it.timeframe == selectedTimeframe }
                     ?: snap.periods.firstOrNull()
+
+                if (snap.googleSearchGrounded || snap.googleSearchQueries.isNotEmpty()) {
+                    item {
+                        GoogleSearchGroundingCard(
+                            searchQueries = snap.googleSearchQueries,
+                            citations = snap.headlines.filter { it.source.startsWith("Google Search") },
+                            compact = true
+                        )
+                    }
+                }
 
                 // FII vs DII Cash Flow Dashboard Card
                 item {

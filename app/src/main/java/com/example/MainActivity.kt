@@ -68,6 +68,7 @@ import androidx.lifecycle.viewmodel.compose.viewModel
 import androidx.lifecycle.viewmodel.initializer
 import androidx.lifecycle.viewmodel.viewModelFactory
 import com.example.data.firebase.UserDataRepository
+import com.example.data.firebase.configureAppCheck
 import com.example.data.model.IpoIssue
 import com.example.data.model.MainTab
 import com.example.data.model.UiState
@@ -113,6 +114,8 @@ class MainActivity : ComponentActivity() {
 
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
+        // Configure Firebase App Check with launch intent before any UI, ViewModels, or Firebase operations
+        configureAppCheck(this, intent)
         enableEdgeToEdge()
         ProfitEarnNotificationHelper.ensureChannelsCreated(applicationContext)
         captureDeepLink(intent)
@@ -268,6 +271,8 @@ private fun ProfitEarnAuthenticatedApp(
     val isCopilotOpen by viewModel.isCopilotOpen.collectAsStateWithLifecycle()
     val isCopilotStreaming by viewModel.isCopilotStreaming.collectAsStateWithLifecycle()
     val copilotResearchStatus by viewModel.copilotResearchStatus.collectAsStateWithLifecycle()
+    val copilotSearchQueries by viewModel.copilotSearchQueries.collectAsStateWithLifecycle()
+    val copilotSearchCitations by viewModel.copilotSearchCitations.collectAsStateWithLifecycle()
     val streamingAssistantText by viewModel.streamingAssistantText.collectAsStateWithLifecycle()
     val copilotError by viewModel.copilotError.collectAsStateWithLifecycle()
     val alertSettings by viewModel.alertSettings.collectAsStateWithLifecycle()
@@ -608,6 +613,8 @@ private fun ProfitEarnAuthenticatedApp(
             isStreaming = isCopilotStreaming,
             researchStatus = copilotResearchStatus,
             streamingText = streamingAssistantText,
+            searchQueries = copilotSearchQueries,
+            searchCitations = copilotSearchCitations,
             copilotError = copilotError,
             prefilledLotIpo = prefilledLotIpo,
             onClearPrefilledLotIpo = { prefilledLotIpo = null },

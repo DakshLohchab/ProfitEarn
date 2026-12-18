@@ -46,6 +46,7 @@ import androidx.compose.material.icons.rounded.NotificationsActive
 import androidx.compose.material.icons.rounded.NotificationsNone
 import androidx.compose.material.icons.rounded.Refresh
 import androidx.compose.material.icons.rounded.Search
+import androidx.compose.material.icons.rounded.TravelExplore
 import androidx.compose.material3.DropdownMenu
 import androidx.compose.material3.DropdownMenuItem
 import androidx.compose.material3.Icon
@@ -179,15 +180,28 @@ fun ProfitEarnTopHeader(
                                 verticalAlignment = Alignment.CenterVertically,
                                 modifier = Modifier.padding(horizontal = 6.dp, vertical = 2.dp)
                             ) {
+                                if (selectedModel.usesGeminiSearch) {
+                                    Icon(
+                                        imageVector = Icons.Rounded.TravelExplore,
+                                        contentDescription = "Google Search Grounded",
+                                        tint = extended.bullish,
+                                        modifier = Modifier.size(12.dp)
+                                    )
+                                    Spacer(Modifier.width(3.dp))
+                                }
                                 Text(
-                                    text = "$0 ${selectedModel.shortLabel}",
+                                    text = if (selectedModel.usesGeminiSearch) {
+                                        selectedModel.shortLabel
+                                    } else {
+                                        "$0 ${selectedModel.shortLabel}"
+                                    },
                                     style = MaterialTheme.typography.labelSmall,
                                     color = extended.bullish,
                                     maxLines = 1
                                 )
                                 Icon(
                                     imageVector = Icons.Rounded.KeyboardArrowDown,
-                                    contentDescription = "Switch free model",
+                                    contentDescription = "Switch AI model",
                                     tint = extended.bullish,
                                     modifier = Modifier.size(14.dp)
                                 )

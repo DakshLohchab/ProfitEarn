@@ -94,25 +94,30 @@ fun LongTermBeginnerGuideCard(
 
     val friendlyVerdict = when {
         verdict.goodForLongTerm.equals("Yes", ignoreCase = true) ->
-            Triple("Good for 3–5+ Yrs", extended.bullishContainer, extended.bullish)
+            Quad("Good for 3–5+ Yrs", extended.bullishContainer, extended.bullish, Icons.Rounded.CheckCircle)
         verdict.goodForLongTerm.equals("No", ignoreCase = true) ->
-            Triple("Risky for Long Term", extended.bearishContainer, extended.bearish)
+            Quad("Risky for Long Term", extended.bearishContainer, extended.bearish, Icons.Rounded.WarningAmber)
         else ->
-            Triple("Wait for Better Price", extended.cautionContainer, extended.caution)
+            Quad("Wait for Better Price", extended.cautionContainer, extended.caution, Icons.Rounded.Info)
     }
 
     val summaryText = verdict.longTermSimpleVerdictSummary.ifBlank {
         when {
             verdict.goodForLongTerm.equals("Yes", ignoreCase = true) ->
-                "This company shows promising business strength for holding 3–5+ years. Check the 6 simple questions below to see why."
+                "We chose \"Good for 3–5+ Yrs\" because ${verdict.ipoName} shows encouraging business fundamentals and financial stability for patient holding."
             verdict.goodForLongTerm.equals("No", ignoreCase = true) ->
-                "For a beginner planning to hold 3–5+ years, this IPO carries extra risk right now. Check the watchouts below before investing."
+                "We chose \"Risky for Long Term\" because for a beginner planning to hold 3–5+ years, the current risks outweigh the proven rewards."
             else ->
-                "Rather than rushing in on listing day, beginners looking for a 3–5+ year investment can watch 1–2 quarterly results after listing and wait for a calmer price."
+                "We chose \"Wait for Better Price\" because watching 1–2 quarterly results after listing helps beginners confirm steady growth without overpaying on Day 1."
         }
     }
 
     val checks = remember(verdict) { buildBeginnerChecks(verdict) }
+    val whyReasons = remember(verdict, checks) {
+        verdict.longTermVerdictReasons.ifEmpty {
+            deriveWhyReasonsFromChecks(verdict, checks)
+        }
+    }
 
     Card(
         shape = RoundedCornerShape(16.dp),
@@ -159,19 +164,73 @@ fun LongTermBeginnerGuideCard(
                 }
             }
 
-            // Plain-English Verdict Summary Box
+            // "Why We Chose This Verdict" Plain-English Explanation Box
             Surface(
                 shape = RoundedCornerShape(12.dp),
                 color = friendlyVerdict.second.copy(alpha = 0.35f),
-                border = BorderStroke(1.dp, friendlyVerdict.third.copy(alpha = 0.35f)),
-                modifier = Modifier.fillMaxWidth()
+                border = BorderStroke(1.dp, friendlyVerdict.third.copy(alpha = 0.4f)),
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .testTag("long_term_why_chosen_card")
             ) {
-                Text(
-                    text = summaryText,
-                    style = MaterialTheme.typography.bodySmall.copy(lineHeight = 19.sp),
-                    color = MaterialTheme.colorScheme.onSurface,
-                    modifier = Modifier.padding(12.dp)
-                )
+                Column(
+                    modifier = Modifier.padding(12.dp),
+                    verticalArrangement = Arrangement.spacedBy(8.dp)
+                ) {
+                    Row(
+                        verticalAlignment = Alignment.CenterVertically,
+                        horizontalArrangement = Arrangement.spacedBy(6.dp)
+                    ) {
+                        Icon(
+                            imageVector = friendlyVerdict.fourth,
+                            contentDescription = friendlyVerdict.first,
+                            tint = friendlyVerdict.third,
+                            modifier = Modifier.size(16.dp)
+                        )
+                        Text(
+                            text = "Why we chose \"${friendlyVerdict.first}\"",
+                            style = MaterialTheme.typography.labelLarge.copy(fontWeight = FontWeight.Bold),
+                            color = friendlyVerdict.third
+                        )
+                    }
+                    Text(
+                        text = summaryText,
+                        style = MaterialTheme.typography.bodySmall.copy(lineHeight = 19.sp),
+                        color = MaterialTheme.colorScheme.onSurface
+                    )
+                    if (whyReasons.isNotEmpty()) {
+                        HorizontalDivider(color = friendlyVerdict.third.copy(alpha = 0.25f))
+                        Column(verticalArrangement = Arrangement.spacedBy(6.dp)) {
+                            whyReasons.forEachIndexed { idx, reason ->
+                                Row(
+                                    modifier = Modifier.fillMaxWidth(),
+                                    verticalAlignment = Alignment.Top,
+                                    horizontalArrangement = Arrangement.spacedBy(8.dp)
+                                ) {
+                                    Surface(
+                                        shape = RoundedCornerShape(6.dp),
+                                        color = friendlyVerdict.third.copy(alpha = 0.16f),
+                                        modifier = Modifier.size(20.dp)
+                                    ) {
+                                        Text(
+                                            text = "${idx + 1}",
+                                            style = MaterialTheme.typography.labelSmall.copy(fontWeight = FontWeight.Bold),
+                                            color = friendlyVerdict.third,
+                                            modifier = Modifier.padding(top = 2.dp),
+                                            textAlign = androidx.compose.ui.text.style.TextAlign.Center
+                                        )
+                                    }
+                                    Text(
+                                        text = reason,
+                                        style = MaterialTheme.typography.bodySmall.copy(lineHeight = 18.sp),
+                                        color = MaterialTheme.colorScheme.onSurface,
+                                        modifier = Modifier.weight(1f)
+                                    )
+                                }
+                            }
+                        }
+                    }
+                }
             }
 
             // Built-in Beginner Guide + Searchable Stock Term Glossary Box
@@ -750,4 +809,33 @@ private fun inferSignalFromText(
     if (riskWords.any { lower.contains(it) }) return BeginnerCheckSignal.RISK
     if (positiveWords.any { lower.contains(it) }) return BeginnerCheckSignal.HEALTHY
     return BeginnerCheckSignal.WATCH
+}
+
+private fun deriveWhyReasonsFromChecks(
+    verdict: IpoDeepDiveVerdict,
+    checks: List<PlainEnglishCheck>
+): List<String> {
+    val reasons = mutableListOf<String>()
+    val isYes = verdict.goodForLongTerm.equals("Yes", ignoreCase = true)
+    val isNo = verdict.goodForLongTerm.equals("No", ignoreCase = true)
+
+    val prioritized = when {
+        isYes -> checks.filter { it.signal == BeginnerCheckSignal.HEALTHY } +
+            checks.filter { it.signal == BeginnerCheckSignal.WATCH }
+        isNo -> checks.filter { it.signal == BeginnerCheckSignal.RISK } +
+            checks.filter { it.signal == BeginnerCheckSignal.WATCH || it.signal == BeginnerCheckSignal.INFO }
+        else -> checks.filter { it.signal == BeginnerCheckSignal.WATCH || it.signal == BeginnerCheckSignal.RISK } +
+            checks.filter { it.signal == BeginnerCheckSignal.HEALTHY }
+    }
+
+    prioritized.take(3).forEach { check ->
+        val topic = check.proTermLabel
+        reasons.add("$topic: ${check.companyValue}")
+    }
+
+    if (reasons.size < 3 && verdict.scorecard.drhpRisks.isNotEmpty()) {
+        reasons.add("Key watchpoint: ${verdict.scorecard.drhpRisks.first()}")
+    }
+
+    return reasons.distinct().take(4)
 }

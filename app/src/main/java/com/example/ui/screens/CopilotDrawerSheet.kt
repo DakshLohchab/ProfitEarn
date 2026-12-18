@@ -76,9 +76,11 @@ import com.example.data.model.CopilotThread
 import com.example.data.model.CopilotWorkflow
 import com.example.data.model.FreeLlmModel
 import com.example.data.model.IpoIssue
+import com.example.data.model.NewsCitation
 import com.example.data.model.UiState
 import com.example.ui.components.ApiKeyNoticeBanner
 import com.example.ui.components.CopilotFormattedContent
+import com.example.ui.components.GoogleSearchGroundingCard
 import com.example.ui.theme.ProfitEarnThemeExtras
 
 @OptIn(ExperimentalMaterial3Api::class)
@@ -93,6 +95,8 @@ fun CopilotDrawerSheet(
     isStreaming: Boolean,
     researchStatus: String?,
     streamingText: String,
+    searchQueries: List<String> = emptyList(),
+    searchCitations: List<NewsCitation> = emptyList(),
     copilotError: String?,
     prefilledLotIpo: IpoIssue?,
     onClearPrefilledLotIpo: () -> Unit,
@@ -173,7 +177,14 @@ fun CopilotDrawerSheet(
                         color = MaterialTheme.colorScheme.onSurface
                     )
                     Text(
-                        text = "$contextLabel • ${selectedModel.shortLabel} ($0)",
+                        text = when {
+                            isOpenRouterConfigured && selectedModel.usesGeminiSearch ->
+                                "$contextLabel • OpenRouter Free ($0)"
+                            isOpenRouterConfigured ->
+                                "$contextLabel • ${selectedModel.shortLabel} via OpenRouter ($0)"
+                            else ->
+                                "$contextLabel • Gemini 4 + Google Search"
+                        },
                         style = MaterialTheme.typography.labelSmall,
                         color = extended.bullish,
                         maxLines = 1,
@@ -381,8 +392,27 @@ fun CopilotDrawerSheet(
                     item {
                         CopilotBubble(
                             isUser = false,
-                            content = streamingText.ifBlank { "Synthesizing live market data via ${selectedModel.shortLabel}…" },
+                            content = streamingText.ifBlank {
+                                when {
+                                    isOpenRouterConfigured && selectedModel.usesGeminiSearch ->
+                                        "Synthesizing live market data via OpenRouter Free ($0)…"
+                                    isOpenRouterConfigured ->
+                                        "Synthesizing live market data via ${selectedModel.shortLabel} (OpenRouter $0)…"
+                                    else ->
+                                        "Searching Google & synthesizing live market data via Gemini 4…"
+                                }
+                            },
                             isStreaming = true
+                        )
+                    }
+                }
+
+                if (searchQueries.isNotEmpty() || searchCitations.isNotEmpty()) {
+                    item {
+                        GoogleSearchGroundingCard(
+                            searchQueries = searchQueries,
+                            citations = searchCitations,
+                            compact = true
                         )
                     }
                 }

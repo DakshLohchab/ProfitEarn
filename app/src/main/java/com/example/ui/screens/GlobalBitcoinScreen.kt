@@ -46,6 +46,7 @@ import com.example.data.model.MacroNewsItem
 import com.example.data.model.TickerQuote
 import com.example.data.model.UiState
 import com.example.ui.components.ApiKeyNoticeBanner
+import com.example.ui.components.GoogleSearchGroundingCard
 import com.example.ui.components.ModuleHeaderRow
 import com.example.ui.components.SebiDisclaimerFooter
 import com.example.ui.components.SparklineCanvas
@@ -121,6 +122,16 @@ fun GlobalBitcoinScreen(
 
             is UiState.Success -> {
                 val snap = globalState.data
+
+                if (snap.googleSearchGrounded || snap.googleSearchQueries.isNotEmpty() || snap.googleSearchCitations.isNotEmpty()) {
+                    item {
+                        GoogleSearchGroundingCard(
+                            searchQueries = snap.googleSearchQueries,
+                            citations = snap.googleSearchCitations,
+                            compact = true
+                        )
+                    }
+                }
 
                 // Bitcoin & Crypto Hero Desk
                 item {

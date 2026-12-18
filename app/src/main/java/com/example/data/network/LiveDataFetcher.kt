@@ -69,6 +69,8 @@ data class InvestorGainDetailSnapshot(
     val yearlyFinancials: List<com.example.data.model.IpoFinancialPeriod> = emptyList(),
     val quarterlyFinancials: List<com.example.data.model.IpoFinancialPeriod> = emptyList(),
     val peerComparisons: List<com.example.data.model.IpoPeerMetricRow> = emptyList(),
+    val subscriptionHistory: List<com.example.data.model.IpoSubscriptionDayPoint> = emptyList(),
+    val gmpDailyTrend: List<com.example.data.model.IpoGmpTrendPoint> = emptyList(),
     val ipoPeRatio: Double? = null,
     val ipoRoePercent: Double? = null,
     val ipoDebtToEquity: Double? = null,
@@ -959,49 +961,114 @@ class LiveDataFetcher(
     }
 
     /**
-     * Fetches an individual IPO's InvestorGain review/detail page (`/ipo/{slug}/{id}/`)
-     * to extract live audited Company Financials (Assets, Revenue/Total Income, PAT)
-     * plus live Issue Details and QIB/NII/Retail subscription breakdown.
+     * Fetches an individual IPO's InvestorGain pages (`/ipo/`, `/gmp/`, `/subscription/`) in parallel
+     * to extract live audited Company Financials, Peer Comparison ratios, day-by-day QIB/NII/Retail
+     * subscription bidding trends, and day-wise GMP up/down trend tables.
      */
     suspend fun fetchInvestorGainIpoDetails(
         ipoName: String,
         detailUrl: String
-    ): InvestorGainDetailSnapshot? = withContext(Dispatchers.IO) {
+    ): InvestorGainDetailSnapshot? = coroutineScope {
         if (detailUrl.isBlank() || !detailUrl.contains("investorgain.com", ignoreCase = true)) {
-            return@withContext null
+            return@coroutineScope null
         }
-        val candidateUrls = listOf(
-            detailUrl.replace("/gmp/", "/ipo/"),
-            detailUrl
-        ).distinct()
+
+        val ipoPageUrl = detailUrl
+            .replace("/gmp/", "/ipo/")
+            .replace("/subscription/", "/ipo/")
+        val gmpPageUrl = ipoPageUrl.replace("/ipo/", "/gmp/")
+        val subPageUrl = ipoPageUrl.replace("/ipo/", "/subscription/")
 
         val client = httpClient.newBuilder()
             .connectTimeout(8, TimeUnit.SECONDS)
             .readTimeout(10, TimeUnit.SECONDS)
             .build()
 
-        for (targetUrl in candidateUrls) {
+        suspend fun fetchPageHtml(url: String, referer: String): String? = withContext(Dispatchers.IO) {
             try {
                 val req = Request.Builder()
-                    .url(targetUrl)
+                    .url(url)
                     .header("User-Agent", USER_AGENT)
                     .header("Accept", "text/html,application/xhtml+xml")
-                    .header("Referer", INVESTORGAIN_GMP_PAGE)
+                    .header("Referer", referer)
                     .build()
-
                 client.newCall(req).execute().use { resp ->
-                    if (!resp.isSuccessful) return@use
-                    val html = resp.body?.string() ?: return@use
-                    val parsed = parseInvestorGainDetailHtml(ipoName, targetUrl, html)
-                    if (parsed.yearlyFinancials.isNotEmpty() || parsed.quarterlyFinancials.isNotEmpty() || parsed.rawKeyFacts.isNotBlank()) {
-                        return@withContext parsed
-                    }
+                    if (!resp.isSuccessful) return@withContext null
+                    resp.body?.string()
                 }
             } catch (e: Exception) {
-                Log.w(TAG, "InvestorGain detail fetch skipped ($targetUrl): ${e.message}")
+                Log.w(TAG, "InvestorGain page fetch skipped ($url): ${e.message}")
+                null
             }
         }
-        null
+
+        val ipoHtmlDef = async { fetchPageHtml(ipoPageUrl, INVESTORGAIN_GMP_PAGE) }
+        val gmpHtmlDef = async {
+            if (gmpPageUrl != ipoPageUrl) fetchPageHtml(gmpPageUrl, INVESTORGAIN_GMP_PAGE) else null
+        }
+        val subHtmlDef = async {
+            if (subPageUrl != ipoPageUrl) fetchPageHtml(subPageUrl, INVESTORGAIN_SUB_PAGE) else null
+        }
+
+        val ipoHtml = ipoHtmlDef.await()
+        val gmpHtml = gmpHtmlDef.await()
+        val subHtml = subHtmlDef.await()
+
+        val parsedPages = listOfNotNull(
+            ipoHtml?.let { parseInvestorGainDetailHtml(ipoName, ipoPageUrl, it) },
+            gmpHtml?.let { parseInvestorGainDetailHtml(ipoName, gmpPageUrl, it) },
+            subHtml?.let { parseInvestorGainDetailHtml(ipoName, subPageUrl, it) }
+        )
+        if (parsedPages.isEmpty()) return@coroutineScope null
+
+        val primary = parsedPages.first()
+        val mergedYearly = parsedPages.flatMap { it.yearlyFinancials }
+            .distinctBy { it.periodLabel }
+            .sortedBy { financialPeriodSortKey(it.periodLabel) }
+            .takeLast(4)
+        val mergedQuarterly = parsedPages.flatMap { it.quarterlyFinancials }
+            .distinctBy { it.periodLabel }
+            .sortedBy { financialPeriodSortKey(it.periodLabel) }
+            .takeLast(4)
+        val mergedPeers = parsedPages.flatMap { it.peerComparisons }
+            .distinctBy { normalizeCompanyKey(it.companyName) }
+            .take(6)
+        val mergedSubHistory = parsedPages
+            .maxByOrNull { it.subscriptionHistory.size }
+            ?.subscriptionHistory
+            .orEmpty()
+        val mergedGmpTrend = parsedPages
+            .maxByOrNull { it.gmpDailyTrend.size }
+            ?.gmpDailyTrend
+            .orEmpty()
+
+        InvestorGainDetailSnapshot(
+            ipoName = ipoName,
+            detailUrl = primary.detailUrl,
+            priceBand = parsedPages.firstNotNullOfOrNull { it.priceBand.takeIf { s -> s.isNotBlank() } }.orEmpty(),
+            lotSize = parsedPages.firstNotNullOfOrNull { it.lotSize.takeIf { n -> n > 0 } } ?: 0,
+            issueSize = parsedPages.firstNotNullOfOrNull { it.issueSize.takeIf { s -> s.isNotBlank() } }.orEmpty(),
+            freshVsOfs = parsedPages.firstNotNullOfOrNull { it.freshVsOfs.takeIf { s -> s.isNotBlank() } }.orEmpty(),
+            qibSub = parsedPages.firstNotNullOfOrNull { it.qibSub.takeIf { s -> s.isNotBlank() } }.orEmpty(),
+            niiSub = parsedPages.firstNotNullOfOrNull { it.niiSub.takeIf { s -> s.isNotBlank() } }.orEmpty(),
+            retailSub = parsedPages.firstNotNullOfOrNull { it.retailSub.takeIf { s -> s.isNotBlank() } }.orEmpty(),
+            totalSub = parsedPages.firstNotNullOfOrNull { it.totalSub.takeIf { s -> s.isNotBlank() } }.orEmpty(),
+            yearlyFinancials = mergedYearly,
+            quarterlyFinancials = mergedQuarterly,
+            peerComparisons = mergedPeers,
+            subscriptionHistory = mergedSubHistory,
+            gmpDailyTrend = mergedGmpTrend,
+            ipoPeRatio = parsedPages.firstNotNullOfOrNull { it.ipoPeRatio },
+            ipoRoePercent = parsedPages.firstNotNullOfOrNull { it.ipoRoePercent },
+            ipoDebtToEquity = parsedPages.firstNotNullOfOrNull { it.ipoDebtToEquity },
+            rawFinancialSummary = parsedPages.firstNotNullOfOrNull { it.rawFinancialSummary.takeIf { s -> s.isNotBlank() } }.orEmpty(),
+            rawKeyFacts = parsedPages.flatMap { it.rawKeyFacts.split(" | ") }
+                .map { it.trim() }
+                .filter { it.isNotBlank() }
+                .distinct()
+                .take(14)
+                .joinToString(" | ")
+        )
     }
 
     private fun parseInvestorGainDetailHtml(
@@ -1016,6 +1083,8 @@ class LiveDataFetcher(
         val yearly = mutableListOf<com.example.data.model.IpoFinancialPeriod>()
         val quarterly = mutableListOf<com.example.data.model.IpoFinancialPeriod>()
         val peerRows = mutableListOf<com.example.data.model.IpoPeerMetricRow>()
+        val subscriptionDays = mutableListOf<com.example.data.model.IpoSubscriptionDayPoint>()
+        val rawGmpPoints = mutableListOf<Triple<String, com.example.data.model.IpoGmpTrendPoint, Int>>()
         val keyFacts = mutableListOf<String>()
         val financialNotes = mutableListOf<String>()
         var priceBand = ""
@@ -1133,6 +1202,102 @@ class LiveDataFetcher(
                     )
                 }
             }
+            // Case 2C: Day-wise GMP Trend table (GMP Date | IPO Price | GMP | Sub2 | Estimated Listing Price | Last Updated)
+            else if (
+                headerJoined.contains("gmp") &&
+                (headerJoined.contains("date") || headerJoined.contains("listing") || headerJoined.contains("updated")) &&
+                !headerJoined.contains("qib")
+            ) {
+                val headers = rows.first().map { it.lowercase() }
+                val dateIdx = headers.indexOfFirst { it.contains("date") }.coerceAtLeast(0)
+                val ipoPriceIdx = headers.indexOfFirst { it.contains("ipo price") || it == "price" }
+                val gmpIdx = headers.indexOfFirst { (it == "gmp" || it.contains("gmp(") || it.contains("gmp (") || it.startsWith("gmp")) && !it.contains("date") }
+                    .takeIf { it >= 0 } ?: (headers.withIndex().firstOrNull { (i, h) -> h.contains("gmp") && i != dateIdx }?.index ?: -1)
+                val estIdx = headers.indexOfFirst { it.contains("est") && it.contains("list") }
+                val updIdx = headers.indexOfFirst { it.contains("update") || it.contains("time") }
+
+                if (gmpIdx >= 0) {
+                    val refYear = currentIstYear()
+                    rows.drop(1).forEachIndexed { idx, r ->
+                        val rawDate = r.getOrNull(dateIdx).orEmpty().trim()
+                        val rawGmp = r.getOrNull(gmpIdx).orEmpty().trim()
+                        if (rawDate.isBlank() || rawGmp.isBlank() || rawGmp == "--") return@forEachIndexed
+                        val gmpVal = extractFirstSignedNumber(rawGmp) ?: return@forEachIndexed
+                        val ipoPrice = ipoPriceIdx.takeIf { it in r.indices }?.let { extractLastNumber(r[it]) }
+                        val estRaw = estIdx.takeIf { it in r.indices }?.let { r[it] }.orEmpty()
+                        val estPrice = extractFirstSignedNumber(estRaw)?.takeIf { it > 0.0 }
+                        val pctMatch = Regex("\\(([+-]?\\d+(?:\\.\\d+)?)%\\)|([+-]?\\d+(?:\\.\\d+)?)%").find("$estRaw $rawGmp")
+                        val parsedPct = pctMatch?.let { m ->
+                            (m.groupValues[1].ifBlank { m.groupValues[2] }).toDoubleOrNull()
+                        } ?: if (ipoPrice != null && ipoPrice > 0.0) (gmpVal / ipoPrice) * 100.0 else null
+                        val isoDate = parseFlexibleIndianDateToIso(rawDate, refYear).orEmpty()
+                        val shortDate = formatShortDayLabel(rawDate, isoDate)
+                        val updLabel = updIdx.takeIf { it in r.indices }?.let { r[it].trim() }.orEmpty()
+
+                        rawGmpPoints.add(
+                            Triple(
+                                isoDate.ifBlank { String.format(Locale.US, "%04d", 9999 - idx) },
+                                com.example.data.model.IpoGmpTrendPoint(
+                                    dateLabel = shortDate,
+                                    gmpInr = gmpVal,
+                                    gmpPercent = parsedPct,
+                                    estimatedListingInr = estPrice ?: if (ipoPrice != null && ipoPrice > 0.0) ipoPrice + gmpVal else null,
+                                    deltaInr = 0.0,
+                                    lastUpdatedLabel = updLabel
+                                ),
+                                idx
+                            )
+                        )
+                    }
+                }
+            }
+            // Case 2D: Day-by-Day QIB / NII / Retail Subscription History table
+            else if (
+                (headerJoined.contains("day") || headerJoined.contains("date")) &&
+                listOf(
+                    headerJoined.contains("qib"),
+                    headerJoined.contains("nii") || headerJoined.contains("hni"),
+                    headerJoined.contains("rii") || headerJoined.contains("retail"),
+                    headerJoined.contains("total")
+                ).count { it } >= 2
+            ) {
+                val headers = rows.first().map { it.lowercase() }
+                val dayIdx = headers.indexOfFirst { it.contains("day") || it.contains("date") }.coerceAtLeast(0)
+                val qibIdx = headers.indexOfFirst { it.contains("qib") }
+                val niiIdx = headers.indexOfFirst { it.contains("nii") || (it.contains("hni") && !it.contains("bhni") && !it.contains("shni")) }
+                    .takeIf { it >= 0 } ?: headers.indexOfFirst { it.contains("hni") }
+                val retailIdx = headers.indexOfFirst { it.contains("rii") || it.contains("retail") }
+                val totalIdx = headers.indexOfFirst { it.contains("total") }
+
+                rows.drop(1).forEachIndexed { idx, r ->
+                    val rawDayCell = r.getOrNull(dayIdx).orEmpty().trim()
+                    if (rawDayCell.isBlank()) return@forEachIndexed
+                    val qibVal = qibIdx.takeIf { it in r.indices }?.let { extractOptionalMetric(r[it]) } ?: 0.0
+                    val niiVal = niiIdx.takeIf { it in r.indices }?.let { extractOptionalMetric(r[it]) } ?: 0.0
+                    val retailVal = retailIdx.takeIf { it in r.indices }?.let { extractOptionalMetric(r[it]) } ?: 0.0
+                    val totalVal = totalIdx.takeIf { it in r.indices }?.let { extractOptionalMetric(r[it]) } ?: 0.0
+                    if (qibVal <= 0.0 && niiVal <= 0.0 && retailVal <= 0.0 && totalVal <= 0.0) return@forEachIndexed
+
+                    val dayMatch = Regex("Day\\s*(\\d+)", RegexOption.IGNORE_CASE).find(rawDayCell)
+                    val dayLabel = dayMatch?.let { "Day ${it.groupValues[1]}" } ?: "Day ${idx + 1}"
+                    val datePart = rawDayCell
+                        .replace(Regex("Day\\s*\\d+\\s*[-:(]*", RegexOption.IGNORE_CASE), "")
+                        .replace(")", "")
+                        .trim()
+                        .take(14)
+
+                    subscriptionDays.add(
+                        com.example.data.model.IpoSubscriptionDayPoint(
+                            dayLabel = dayLabel,
+                            dateLabel = datePart,
+                            qibMultiple = qibVal.coerceAtLeast(0.0),
+                            niiMultiple = niiVal.coerceAtLeast(0.0),
+                            retailMultiple = retailVal.coerceAtLeast(0.0),
+                            totalMultiple = totalVal.coerceAtLeast(0.0)
+                        )
+                    )
+                }
+            }
             // Case 3: Key-value IPO details, KPIs & subscription tables
             else {
                 rows.forEach { r ->
@@ -1182,6 +1347,21 @@ class LiveDataFetcher(
         val orderedQuarterly = quarterly.distinctBy { it.periodLabel }.sortedBy { financialPeriodSortKey(it.periodLabel) }.takeLast(4)
         val dedupedPeers = peerRows.distinctBy { normalizeCompanyKey(it.companyName) }.take(6)
 
+        val orderedSubDays = subscriptionDays
+            .distinctBy { it.dayLabel }
+            .sortedBy { Regex("(\\d+)").find(it.dayLabel)?.groupValues?.get(1)?.toIntOrNull() ?: 99 }
+            .take(6)
+
+        val orderedGmpRaw = rawGmpPoints
+            .distinctBy { it.second.dateLabel }
+            .sortedBy { it.first }
+            .map { it.second }
+            .takeLast(12)
+        val orderedGmpWithDeltas = orderedGmpRaw.mapIndexed { idx, pt ->
+            val delta = if (idx == 0) 0.0 else pt.gmpInr - orderedGmpRaw[idx - 1].gmpInr
+            pt.copy(deltaInr = delta)
+        }
+
         return InvestorGainDetailSnapshot(
             ipoName = ipoName,
             detailUrl = url,
@@ -1196,12 +1376,26 @@ class LiveDataFetcher(
             yearlyFinancials = orderedYearly,
             quarterlyFinancials = orderedQuarterly,
             peerComparisons = dedupedPeers,
+            subscriptionHistory = orderedSubDays,
+            gmpDailyTrend = orderedGmpWithDeltas,
             ipoPeRatio = ipoPeRatio,
             ipoRoePercent = ipoRoePercent,
             ipoDebtToEquity = ipoDebtToEquity,
             rawFinancialSummary = financialNotes.joinToString(" | "),
             rawKeyFacts = keyFacts.distinct().take(12).joinToString(" | ")
         )
+    }
+
+    private fun formatShortDayLabel(rawDate: String, isoDate: String): String {
+        if (isoDate.matches(Regex("\\d{4}-\\d{2}-\\d{2}"))) {
+            return try {
+                val parsed = SimpleDateFormat("yyyy-MM-dd", Locale.US).parse(isoDate)
+                if (parsed != null) SimpleDateFormat("dd MMM", Locale.US).format(parsed) else rawDate.take(10)
+            } catch (_: Exception) {
+                rawDate.take(10)
+            }
+        }
+        return rawDate.replace(Regex(",?\\s*20\\d{2}"), "").trim().take(10)
     }
 
     private fun extractOptionalMetric(raw: String): Double? {

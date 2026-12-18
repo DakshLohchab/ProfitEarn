@@ -16,9 +16,11 @@ import com.example.data.model.GlobalMarketSnapshot
 import com.example.data.model.IpoDeepDiveVerdict
 import com.example.data.model.IpoFeedSnapshot
 import com.example.data.model.IpoFinancialPeriod
+import com.example.data.model.IpoGmpTrendPoint
 import com.example.data.model.IpoIssue
 import com.example.data.model.IpoPeerMetricRow
 import com.example.data.model.IpoStatus
+import com.example.data.model.IpoSubscriptionDayPoint
 import com.example.data.model.MacroNewsItem
 import com.example.data.model.NewsCitation
 import com.example.data.model.SectorFlowItem
@@ -26,6 +28,8 @@ import com.example.data.model.TickerQuote
 import com.example.data.network.DividendLiveFetcher
 import com.example.data.network.FiiDiiLiveData
 import com.example.data.network.FiiDiiLiveFetcher
+import com.example.data.network.GeminiSearchGroundingClient
+import com.example.data.network.GeminiStreamEvent
 import com.example.data.network.InvestorGainDetailSnapshot
 import com.example.data.network.InvestorGainIpoRecord
 import com.example.data.network.LiveDataFetcher
@@ -36,6 +40,7 @@ import kotlinx.coroutines.async
 import kotlinx.coroutines.awaitAll
 import kotlinx.coroutines.coroutineScope
 import kotlinx.coroutines.flow.Flow
+import kotlinx.coroutines.flow.map
 import kotlinx.coroutines.withTimeoutOrNull
 import org.json.JSONArray
 import org.json.JSONObject
@@ -46,6 +51,7 @@ class FinancialIntelligenceRepository(
     val fiiDiiLiveFetcher: FiiDiiLiveFetcher = FiiDiiLiveFetcher(),
     val dividendLiveFetcher: DividendLiveFetcher = DividendLiveFetcher(liveDataFetcher),
     val openRouterClient: OpenRouterClient = OpenRouterClient(),
+    val geminiSearchClient: GeminiSearchGroundingClient = GeminiSearchGroundingClient(),
     private val cache: TtlCache = TtlCache()
 ) {
     companion object {
@@ -53,12 +59,92 @@ class FinancialIntelligenceRepository(
         private const val RECENT_LISTING_MAX_DAYS = 30L
     }
 
+    private data class UnifiedLlmJsonResult(
+        val json: JSONObject,
+        val modelUsed: String,
+        val googleSearchGrounded: Boolean,
+        val searchQueries: List<String>,
+        val searchCitations: List<NewsCitation>
+    )
+
     @Volatile
     private var cachedInvestorGainRecords: List<InvestorGainIpoRecord> = emptyList()
 
     fun isOpenRouterConfigured(): Boolean = openRouterClient.hasValidApiKey()
 
+    fun isAiReady(model: FreeLlmModel): Boolean =
+        model.usesGeminiSearch || openRouterClient.hasValidApiKey()
+
     fun todayIstDisplay(): String = LiveDataFetcher.todayIstDisplay()
+
+    private suspend fun completeIntelligenceJson(
+        systemPrompt: String,
+        userPrompt: String,
+        model: FreeLlmModel,
+        temperature: Double = 0.2,
+        maxTokens: Int = 4096
+    ): Result<UnifiedLlmJsonResult> {
+        suspend fun runGemini(): Result<UnifiedLlmJsonResult> {
+            val groundedPrompt = "$userPrompt\n\nIMPORTANT: Return ONLY a single strictly valid JSON object with no surrounding markdown or commentary."
+            val res = geminiSearchClient.completeGroundedJson(
+                systemPrompt = systemPrompt,
+                userPrompt = groundedPrompt,
+                maxOutputTokens = maxTokens
+            )
+            val data = res.getOrElse { return Result.failure(it) }
+            val json = openRouterClient.extractJsonObject(data.content)
+                ?: return Result.failure(IllegalStateException("Gemini response did not contain valid JSON."))
+            return Result.success(
+                UnifiedLlmJsonResult(
+                    json = json,
+                    modelUsed = data.modelUsed,
+                    googleSearchGrounded = data.searchQueries.isNotEmpty() || data.citations.isNotEmpty(),
+                    searchQueries = data.searchQueries,
+                    searchCitations = data.citations
+                )
+            )
+        }
+
+        suspend fun runOpenRouter(targetModel: FreeLlmModel): Result<UnifiedLlmJsonResult> {
+            val orRes = openRouterClient.complete(
+                messages = listOf(
+                    OpenRouterChatMessage("system", systemPrompt),
+                    OpenRouterChatMessage("user", userPrompt)
+                ),
+                preferredModel = targetModel,
+                expectJson = true,
+                temperature = temperature
+            )
+            val orData = orRes.getOrElse { return Result.failure(it) }
+            val orJson = openRouterClient.extractJsonObject(orData.content)
+                ?: return Result.failure(IllegalStateException("OpenRouter response did not contain valid JSON."))
+            return Result.success(
+                UnifiedLlmJsonResult(
+                    json = orJson,
+                    modelUsed = orData.modelUsed,
+                    googleSearchGrounded = false,
+                    searchQueries = emptyList(),
+                    searchCitations = emptyList()
+                )
+            )
+        }
+
+        if (model.usesGeminiSearch || !openRouterClient.hasValidApiKey()) {
+            val geminiRes = runGemini()
+            if (geminiRes.isSuccess) return geminiRes
+            // Automatic failover to OpenRouter $0 free tier if Gemini quota is exceeded or temporarily unavailable
+            if (openRouterClient.hasValidApiKey()) {
+                val fallback = runOpenRouter(FreeLlmModel.OPENROUTER_FREE)
+                if (fallback.isSuccess) return fallback
+            }
+            return geminiRes
+        }
+
+        val orResult = runOpenRouter(model)
+        if (orResult.isSuccess) return orResult
+        // Seamless automatic fallback to Gemini 4 Hydrogen + Google Search if OpenRouter free tier is busy
+        return runGemini()
+    }
 
     // --- 1. Live Ticker Strip ---
 
@@ -783,6 +869,22 @@ class FinancialIntelligenceRepository(
                     }
                     append("\nInvestorGain Verified Peer Comparison Table: $peerSummary")
                 }
+                if (igDetails.subscriptionHistory.isNotEmpty()) {
+                    val subHistText = igDetails.subscriptionHistory.joinToString(" | ") { d ->
+                        String.format(
+                            Locale.US,
+                            "%s (%s): QIB=%.2fx, NII=%.2fx, Retail=%.2fx, Total=%.2fx",
+                            d.dayLabel, d.dateLabel.ifBlank { "Live" }, d.qibMultiple, d.niiMultiple, d.retailMultiple, d.totalMultiple
+                        )
+                    }
+                    append("\nInvestorGain Verified Day-Wise Subscription History: $subHistText")
+                }
+                if (igDetails.gmpDailyTrend.isNotEmpty()) {
+                    val gmpHistText = igDetails.gmpDailyTrend.joinToString(" | ") { pt ->
+                        String.format(Locale.US, "%s: GMP ₹%.0f (%+.0f)", pt.dateLabel, pt.gmpInr, pt.deltaInr)
+                    }
+                    append("\nInvestorGain Verified Daily GMP Trend: $gmpHistText")
+                }
             }
         }
 
@@ -801,31 +903,10 @@ class FinancialIntelligenceRepository(
         val igYearly = igDetails?.yearlyFinancials.orEmpty()
         val igQuarterly = igDetails?.quarterlyFinancials.orEmpty()
 
-        if (!openRouterClient.hasValidApiKey()) {
-            val fallbackVerdict = buildInvestorGainDirectVerdict(
-                cleanName = cleanName,
-                resolvedStatusLabel = resolvedStatusLabel,
-                resolvedDates = resolvedDates,
-                resolvedUpperPrice = resolvedUpperPrice,
-                resolvedLotSize = resolvedLotSize,
-                resolvedGmpPct = resolvedGmpPct,
-                resolvedGmpText = resolvedGmpText,
-                resolvedPriceBand = resolvedPriceBand,
-                quickVerdict = existingIssue?.quickVerdict ?: matchedIg?.let { computeQuickVerdictFromInvestorGain(it) } ?: "NEUTRAL / HIGH RISK",
-                igDetails = igDetails,
-                niftyCue = niftyCue,
-                todayDisplay = todayDisplay,
-                citations = citations,
-                noteReason = "Add OPENROUTER_API_KEY in the AI Studio Secrets panel for full $0 free-tier LLM valuation & DRHP risk scoring.",
-                modelLabel = "InvestorGain Live (Key Optional)"
-            )
-            cache.put(cacheKey, fallbackVerdict)
-            return@coroutineScope fallbackVerdict
-        }
-
         val prompt = """
             TODAY'S EXACT LIVE IST DATE IS: $todayIso ($todayDisplay).
             Perform an institutional Indian IPO Deep-Dive Decision Engine evaluation for "$cleanName".
+            Use live Google Search when available to verify the latest SEBI RHP/DRHP filings, exact IPO dates, price band, GMP, Day 1-3 QIB/NII/Retail subscription, audited financials, and listed Indian peer comparison ratios (P/E, ROE, Debt-to-Equity).
             $issueMeta
             Overall Indian Market Context: $niftyCue
 
@@ -834,8 +915,8 @@ class FinancialIntelligenceRepository(
 
             STRICT ACCURACY RULES:
             - Determine the IPO's REAL live status as of $todayIso ("OPEN NOW", "UPCOMING", "RECENTLY LISTED", "CLOSED / ALLOTMENT", or "DRHP FILED / TBA").
-            - If no confirmed dates or price band exist yet in the snippets, explicitly state "Dates / Price Band Not Announced Yet".
-            - For yearlyFinancials and quarterlyFinancials: use the exact ₹ Crore numbers from InvestorGain Audited Company Financials above (or retrieved DRHP/RHP snippets). If not available anywhere above, return [] — NEVER invent numbers!
+            - If no confirmed dates or price band exist yet in the snippets or live Google Search results, explicitly state "Dates / Price Band Not Announced Yet".
+            - For yearlyFinancials and quarterlyFinancials: use exact ₹ Crore numbers from InvestorGain Audited Company Financials above (or verified RHP/DRHP filings via Google Search). If unavailable, return [] — NEVER invent numbers!
 
             Return strictly valid JSON with exact fields:
             - liveStatusLabel: one of "OPEN NOW", "UPCOMING", "RECENTLY LISTED", "CLOSED / ALLOTMENT", "DRHP FILED / TBA"
@@ -845,21 +926,24 @@ class FinancialIntelligenceRepository(
             - gmpPercentEstimate: number (0 if unknown)
             - overallVerdict: one of "STRONG APPLY", "APPLY FOR LISTING GAINS ONLY", "NEUTRAL / HIGH RISK", "AVOID"
             - profitEarnScore: integer 0 to 100
-            - plainEnglishReasoning: 3-4 crisp sentences grounded strictly in retrieved data as of $todayDisplay
+            - plainEnglishReasoning: 3-4 crisp sentences grounded strictly in live data as of $todayDisplay
             - beginnerSummary: 2-3 simple, jargon-free sentences for a first-time stock investor explaining what the business does, whether sales and profits are rising, and the single biggest watchpoint
             - healthTags: array of 2 to 4 beginner-friendly badges, each { "label": "short 2-3 word badge like Growing Revenue or Profitable or High Valuation", "polarity": "POSITIVE"|"CAUTION"|"RISK", "explanation": "1 simple beginner sentence explaining why this tag applies" }
             - yearlyFinancials: chronological array (oldest to newest, 0 to 4 items) of verified annual figures in ₹ Crores, each { "periodLabel": "FY23"|"FY24"|"FY25" etc., "revenueCrores": number, "profitCrores": number (negative if net loss), "assetsCrores": number (0 if not stated), "profitMarginPercent": number or null }
             - quarterlyFinancials: chronological array (oldest to newest, 0 to 4 items) of verified quarterly or interim stub figures in ₹ Crores (e.g. "Q1 FY26", "6M FY26", "9M FY26"), same schema as yearlyFinancials
             - financialUnitLabel: "₹ Crores"
             - financialDataNote: 1 short transparent sentence stating which audited financial periods were found
-            - peerComparisons: array (0 to 5 items) comparing "$cleanName" against 2 to 4 real NSE/BSE listed Indian industry peers. First item should be "$cleanName" with isIpoSubject=true (using InvestorGain KPIs above if present), followed by listed competitors with isIpoSubject=false. Schema per item: { "companyName": string, "ticker": string (NSE symbol like "TCS" or ""), "isIpoSubject": boolean, "peRatio": number or null, "roePercent": number or null, "debtToEquity": number or null }. STRICT RULE: prioritize InvestorGain peer rows & KPIs above and verified RHP/NSE filings; set any unknown ratio to null; return [] if this is an early DRHP with no disclosed peers or valuation ratios — NEVER invent numbers.
+            - peerComparisons: array (0 to 5 items) comparing "$cleanName" against 2 to 4 real NSE/BSE listed Indian industry peers. First item should be "$cleanName" with isIpoSubject=true (using InvestorGain KPIs above or verified RHP P/E, ROE, Debt/Equity from Google Search), followed by listed competitors with isIpoSubject=false. Schema per item: { "companyName": string, "ticker": string (NSE symbol like "TCS" or ""), "isIpoSubject": boolean, "peRatio": number or null, "roePercent": number or null, "debtToEquity": number or null }. STRICT RULE: prioritize InvestorGain peer rows & KPIs above and verified RHP/NSE filings via Google Search; set any unknown ratio to null; return [] if this is an early DRHP with no disclosed peers or valuation ratios — NEVER invent numbers.
             - peerComparisonNote: 1 crisp plain-English beginner sentence comparing "$cleanName"'s price (P/E), profit efficiency (ROE), and loans (Debt-to-Equity) against its listed industry peers
             - goodForListingGain: one of "Yes", "No", "Moderate"
             - projectedListingPriceRange: string in ₹ (or "Awaiting Price Band / GMP")
             - expectedGainPercentRange: string (e.g., "+22% to +31%" or "Awaiting GMP")
             - gmpAndMomentumNote: 2 sentences explaining GMP, QIB/NII momentum, and market mood
+            - subscriptionHistory: chronological array (0 to 5 items) of verified day-wise bidding multiples from InvestorGain or live NSE/BSE reports, each { "dayLabel": "Day 1"|"Day 2"|"Day 3", "dateLabel": "08 Dec", "qibMultiple": number, "niiMultiple": number, "retailMultiple": number, "totalMultiple": number }. Return [] if bidding has not started — NEVER invent numbers.
+            - gmpDailyTrend: chronological array (0 to 10 items, oldest to newest) of verified day-by-day grey market premium updates in ₹ from InvestorGain or live market reports, each { "dateLabel": "06 Dec", "gmpInr": number, "gmpPercent": number or null, "estimatedListingInr": number or null }. Return [] if daily GMP history is unavailable — NEVER fabricate fake dates or values.
             - goodForLongTerm: one of "Yes", "No", "Wait for Dip"
-            - longTermSimpleVerdictSummary: 2-3 very simple, warm sentences written for someone who knows ZERO about the stock market explaining whether this company is worth holding for 3-5+ years and why (avoid raw acronyms like ROE/ROCE/P/E/PAT — use plain everyday words like "profit made per ₹100 invested", "share price vs profits", "loans", and "sales growth")
+            - longTermSimpleVerdictSummary: 2-3 very simple, warm sentences written for someone who knows ZERO about the stock market explicitly explaining WHY you chose this 3-5+ year verdict ("Yes", "No", or "Wait for Dip") for this exact company (avoid raw acronyms like ROE/ROCE/P/E/PAT — use plain everyday words like "profit made per ₹100 invested", "share price vs profits", "loans", and "sales growth")
+            - longTermVerdictReasons: array of 3 to 4 crisp, plain-English bullet reasons specifically explaining WHY you chose this 3-5+ year verdict for "$cleanName" (each reason 1 short sentence citing this company's actual sales/profit trend, share price fairness vs rivals, profit efficiency, loan safety, or biggest risk in everyday language)
             - revenuePatGrowth: concise plain-English summary of sales and profit growth with exact figures if available
             - peVsPeers: concise plain-English summary of whether the IPO share price looks fair, cheap, or expensive compared to similar companies
             - roeRoce: concise plain-English summary of profit efficiency (e.g. "Earns ~₹18 profit per ₹100 of owners' money (18% ROE) — strong" or "Not disclosed yet in retrieved filings")
@@ -869,23 +953,18 @@ class FinancialIntelligenceRepository(
             - drhpRisks: array of 3 simple, plain-English watchout risks for a first-time investor (no confusing jargon)
         """.trimIndent()
 
-        val result = openRouterClient.complete(
-            messages = listOf(
-                OpenRouterChatMessage(
-                    "system",
-                    "You are ProfitEarn's institutional Indian IPO research analyst who explains concepts simply for beginners. Today is $todayIso. Ground every estimate and financial bar value strictly in the InvestorGain data and retrieved snippets. Never fabricate audited financial numbers or launch dates. Output strictly valid JSON."
-                ),
-                OpenRouterChatMessage("user", prompt)
-            ),
-            preferredModel = model,
-            expectJson = true,
-            temperature = 0.15
+        val result = completeIntelligenceJson(
+            systemPrompt = "You are ProfitEarn's institutional Indian IPO research analyst who explains concepts simply for beginners. Today is $todayIso. Ground every estimate, peer ratio, and financial bar value strictly in InvestorGain data, retrieved snippets, and live Google Search results. Never fabricate audited financial numbers or launch dates. Output strictly valid JSON.",
+            userPrompt = prompt,
+            model = model,
+            temperature = 0.15,
+            maxTokens = 6144
         )
 
-        val response = result.getOrNull()
-        val json = response?.content?.let { openRouterClient.extractJsonObject(it) }
+        val unified = result.getOrNull()
+        val json = unified?.json
 
-        val verdict = if (json != null) {
+        val verdict = if (unified != null && json != null) {
             val risksArr = json.optJSONArray("drhpRisks") ?: JSONArray()
             val risks = (0 until risksArr.length()).mapNotNull { idx ->
                 risksArr.optString(idx).takeIf { it.isNotBlank() }
@@ -923,6 +1002,56 @@ class FinancialIntelligenceRepository(
                 buildPeerComparisonTakeaway(cleanName, finalPeers)
             }
 
+            val llmGoodForLongTerm = json.optString("goodForLongTerm", "Wait for Dip")
+            val llmLongTermReasonsArr = json.optJSONArray("longTermVerdictReasons") ?: JSONArray()
+            val parsedLongTermReasons = (0 until llmLongTermReasonsArr.length()).mapNotNull { idx ->
+                llmLongTermReasonsArr.optString(idx).trim().takeIf { it.isNotBlank() }
+            }
+            val finalScorecard = FundamentalScorecard(
+                revenuePatGrowth = json.optString("revenuePatGrowth", igDetails?.rawFinancialSummary?.ifBlank { "Not published yet — check official IPO filing before holding long term" } ?: "Not published yet — check official IPO filing before holding long term"),
+                peVsPeers = json.optString("peVsPeers", "Price comparison with similar companies not published yet"),
+                roeRoce = json.optString("roeRoce", "Profit per ₹100 invested (ROE) not published in retrieved data yet"),
+                debtToEquity = json.optString("debtToEquity", "Loan levels not published in retrieved data yet"),
+                promoterHoldingPostIssue = json.optString("promoterHoldingPostIssue", igDetails?.freshVsOfs?.ifBlank { "Founder ownership details pending in final filing" } ?: "Founder ownership details pending in final filing"),
+                businessMoat = json.optString("businessMoat", "Check how easily competitors can copy this company's products or brand before holding for 3–5+ years."),
+                drhpRisks = risks
+            )
+            val finalLongTermReasons = parsedLongTermReasons.ifEmpty {
+                buildDeterministicLongTermReasons(
+                    companyName = cleanName,
+                    goodForLongTerm = llmGoodForLongTerm,
+                    series = finalYearly.ifEmpty { finalQuarterly },
+                    peers = finalPeers,
+                    scorecard = finalScorecard
+                )
+            }
+
+            val resolvedQib = listOf(igDetails?.qibSub, existingIssue?.qibSub, matchedIg?.qibSub)
+                .firstOrNull { !it.isNullOrBlank() && !it.equals("TBA", true) && it != "--" } ?: "TBA"
+            val resolvedNii = listOf(igDetails?.niiSub, existingIssue?.niiSub, matchedIg?.niiSub)
+                .firstOrNull { !it.isNullOrBlank() && !it.equals("TBA", true) && it != "--" } ?: "TBA"
+            val resolvedRetail = listOf(igDetails?.retailSub, existingIssue?.retailSub, matchedIg?.retailSub)
+                .firstOrNull { !it.isNullOrBlank() && !it.equals("TBA", true) && it != "--" } ?: "TBA"
+            val resolvedTotal = listOf(igDetails?.totalSub, existingIssue?.totalSub, matchedIg?.subTotalText)
+                .firstOrNull { !it.isNullOrBlank() && !it.equals("TBA", true) && it != "--" } ?: "TBA"
+
+            val igSubHist = igDetails?.subscriptionHistory.orEmpty()
+            val llmSubHist = parseSubscriptionHistory(json.optJSONArray("subscriptionHistory"))
+            val finalSubHist = igSubHist.ifEmpty { llmSubHist }
+            val finalSubNote = buildSubscriptionTrendNote(
+                companyName = cleanName,
+                history = finalSubHist,
+                qibLive = resolvedQib,
+                niiLive = resolvedNii,
+                retailLive = resolvedRetail,
+                totalLive = resolvedTotal
+            )
+
+            val igGmpTrend = igDetails?.gmpDailyTrend.orEmpty()
+            val llmGmpTrend = parseGmpDailyTrend(json.optJSONArray("gmpDailyTrend"), llmUpper)
+            val finalGmpTrend = igGmpTrend.ifEmpty { llmGmpTrend }
+            val finalGmpTrendNote = buildGmpTrendNote(cleanName, finalGmpTrend, resolvedGmpText)
+
             IpoDeepDiveVerdict(
                 ipoName = cleanName,
                 liveStatusLabel = json.optString("liveStatusLabel", resolvedStatusLabel).ifBlank { resolvedStatusLabel },
@@ -947,29 +1076,33 @@ class FinancialIntelligenceRepository(
                 projectedListingPriceRange = json.optString("projectedListingPriceRange", resolvedPriceBand),
                 expectedGainPercentRange = json.optString("expectedGainPercentRange", resolvedGmpText),
                 gmpAndMomentumNote = json.optString("gmpAndMomentumNote", "Based on latest live InvestorGain GMP and institutional bidding trends."),
-                goodForLongTerm = json.optString("goodForLongTerm", "Wait for Dip"),
+                qibSubLive = resolvedQib,
+                niiSubLive = resolvedNii,
+                retailSubLive = resolvedRetail,
+                totalSubLive = resolvedTotal,
+                subscriptionHistory = finalSubHist,
+                subscriptionNote = finalSubNote,
+                gmpDailyTrend = finalGmpTrend,
+                gmpTrendNote = finalGmpTrendNote,
+                goodForLongTerm = llmGoodForLongTerm,
                 longTermSimpleVerdictSummary = json.optString("longTermSimpleVerdictSummary", "").ifBlank {
                     buildFallbackLongTermSummary(
                         companyName = cleanName,
-                        goodForLongTerm = json.optString("goodForLongTerm", "Wait for Dip"),
-                        series = finalYearly.ifEmpty { finalQuarterly }
+                        goodForLongTerm = llmGoodForLongTerm,
+                        series = finalYearly.ifEmpty { finalQuarterly },
+                        peers = finalPeers
                     )
                 },
-                scorecard = FundamentalScorecard(
-                    revenuePatGrowth = json.optString("revenuePatGrowth", igDetails?.rawFinancialSummary?.ifBlank { "Not published yet — check official IPO filing before holding long term" } ?: "Not published yet — check official IPO filing before holding long term"),
-                    peVsPeers = json.optString("peVsPeers", "Price comparison with similar companies not published yet"),
-                    roeRoce = json.optString("roeRoce", "Profit per ₹100 invested (ROE) not published in retrieved data yet"),
-                    debtToEquity = json.optString("debtToEquity", "Loan levels not published in retrieved data yet"),
-                    promoterHoldingPostIssue = json.optString("promoterHoldingPostIssue", igDetails?.freshVsOfs?.ifBlank { "Founder ownership details pending in final filing" } ?: "Founder ownership details pending in final filing"),
-                    businessMoat = json.optString("businessMoat", "Check how easily competitors can copy this company's products or brand before holding for 3–5+ years."),
-                    drhpRisks = risks
-                ),
-                citations = citations,
-                modelUsed = response.modelUsed,
+                longTermVerdictReasons = finalLongTermReasons,
+                scorecard = finalScorecard,
+                citations = (unified.searchCitations + citations).distinctBy { it.url }.take(16),
+                googleSearchQueries = unified.searchQueries,
+                googleSearchGrounded = unified.googleSearchGrounded,
+                modelUsed = unified.modelUsed,
                 aiGrounded = true
             )
         } else {
-            val errMsg = result.exceptionOrNull()?.message ?: "Free model rate-limited"
+            val errMsg = result.exceptionOrNull()?.message ?: "AI engine temporarily busy"
             buildInvestorGainDirectVerdict(
                 cleanName = cleanName,
                 resolvedStatusLabel = resolvedStatusLabel,
@@ -981,10 +1114,14 @@ class FinancialIntelligenceRepository(
                 resolvedPriceBand = resolvedPriceBand,
                 quickVerdict = existingIssue?.quickVerdict ?: matchedIg?.let { computeQuickVerdictFromInvestorGain(it) } ?: "NEUTRAL / HIGH RISK",
                 igDetails = igDetails,
+                qibLiveFallback = existingIssue?.qibSub ?: matchedIg?.qibSub ?: "TBA",
+                niiLiveFallback = existingIssue?.niiSub ?: matchedIg?.niiSub ?: "TBA",
+                retailLiveFallback = existingIssue?.retailSub ?: matchedIg?.retailSub ?: "TBA",
+                totalLiveFallback = existingIssue?.totalSub ?: matchedIg?.subTotalText ?: "TBA",
                 niftyCue = niftyCue,
                 todayDisplay = todayDisplay,
                 citations = citations,
-                noteReason = "AI model temporarily busy ($errMsg) — live InvestorGain figures and audited charts are shown directly below.",
+                noteReason = "AI grounding temporarily busy ($errMsg) — live InvestorGain figures and audited charts are shown directly below.",
                 modelLabel = "InvestorGain Live (${model.shortLabel} busy)"
             )
         }
@@ -1004,6 +1141,10 @@ class FinancialIntelligenceRepository(
         resolvedPriceBand: String,
         quickVerdict: String,
         igDetails: InvestorGainDetailSnapshot?,
+        qibLiveFallback: String = "TBA",
+        niiLiveFallback: String = "TBA",
+        retailLiveFallback: String = "TBA",
+        totalLiveFallback: String = "TBA",
         niftyCue: String,
         todayDisplay: String,
         citations: List<NewsCitation>,
@@ -1066,6 +1207,37 @@ class FinancialIntelligenceRepository(
             String.format(Locale.US, "Debt-to-Equity ratio is %.2fx per InvestorGain filings (%s).", it, if (it <= 0.5) "low loans — safer balance sheet" else if (it <= 1.2) "moderate loans" else "high debt load — watch carefully")
         } ?: "Check total company loans vs. its own money in the Balance Sheet — lower loans mean lower risk."
 
+        val hasGrowingProfits = series.size >= 2 &&
+            series.last().profitCrores > 0.0 &&
+            series.last().revenueCrores >= series.first().revenueCrores
+        val latestProfitPositive = series.isNotEmpty() && series.last().profitCrores > 0.0
+        val healthyRoe = (igDetails?.ipoRoePercent ?: 0.0) >= 15.0
+        val lowDebt = igDetails?.ipoDebtToEquity?.let { it <= 0.6 } ?: false
+        val directLongTermVerdict = when {
+            hasGrowingProfits && (healthyRoe || lowDebt) -> "Yes"
+            latestProfitPositive -> "Wait for Dip"
+            else -> "No"
+        }
+        val directScorecard = FundamentalScorecard(
+            revenuePatGrowth = revPatSummary,
+            peVsPeers = peSummary,
+            roeRoce = roeSummary,
+            debtToEquity = debtSummary,
+            promoterHoldingPostIssue = igDetails?.freshVsOfs?.ifBlank { "Check how much of the company founders still keep after the IPO (50%+ is reassuring)." } ?: "Check how much of the company founders still keep after the IPO (50%+ is reassuring).",
+            businessMoat = igDetails?.rawKeyFacts?.ifBlank { "Check what makes customers stay loyal to $cleanName over competitors before holding for 3–5+ years." } ?: "Check what makes customers stay loyal to $cleanName over competitors before holding for 3–5+ years.",
+            drhpRisks = listOf(
+                "Wait for at least 1–2 quarterly results after listing if you are a beginner buying for 3–5+ years.",
+                "Unofficial grey market hype (GMP) reflects short-term buzz, not long-term business strength."
+            )
+        )
+
+        val directQib = igDetails?.qibSub?.takeIf { it.isNotBlank() && !it.equals("TBA", true) } ?: qibLiveFallback
+        val directNii = igDetails?.niiSub?.takeIf { it.isNotBlank() && !it.equals("TBA", true) } ?: niiLiveFallback
+        val directRetail = igDetails?.retailSub?.takeIf { it.isNotBlank() && !it.equals("TBA", true) } ?: retailLiveFallback
+        val directTotal = igDetails?.totalSub?.takeIf { it.isNotBlank() && !it.equals("TBA", true) } ?: totalLiveFallback
+        val directSubHist = igDetails?.subscriptionHistory.orEmpty()
+        val directGmpTrend = igDetails?.gmpDailyTrend.orEmpty()
+
         return IpoDeepDiveVerdict(
             ipoName = cleanName,
             liveStatusLabel = resolvedStatusLabel,
@@ -1096,28 +1268,178 @@ class FinancialIntelligenceRepository(
             projectedListingPriceRange = resolvedPriceBand,
             expectedGainPercentRange = resolvedGmpText,
             gmpAndMomentumNote = "InvestorGain live GMP: $resolvedGmpText • $niftyCue.",
-            goodForLongTerm = if (series.isNotEmpty() && series.last().profitCrores > 0) "Wait for Dip" else "No",
+            qibSubLive = directQib,
+            niiSubLive = directNii,
+            retailSubLive = directRetail,
+            totalSubLive = directTotal,
+            subscriptionHistory = directSubHist,
+            subscriptionNote = buildSubscriptionTrendNote(
+                companyName = cleanName,
+                history = directSubHist,
+                qibLive = directQib,
+                niiLive = directNii,
+                retailLive = directRetail,
+                totalLive = directTotal
+            ),
+            gmpDailyTrend = directGmpTrend,
+            gmpTrendNote = buildGmpTrendNote(cleanName, directGmpTrend, resolvedGmpText),
+            goodForLongTerm = directLongTermVerdict,
             longTermSimpleVerdictSummary = buildFallbackLongTermSummary(
                 companyName = cleanName,
-                goodForLongTerm = if (series.isNotEmpty() && series.last().profitCrores > 0) "Wait for Dip" else "No",
-                series = series
+                goodForLongTerm = directLongTermVerdict,
+                series = series,
+                peers = directPeers
             ),
-            scorecard = FundamentalScorecard(
-                revenuePatGrowth = revPatSummary,
-                peVsPeers = peSummary,
-                roeRoce = roeSummary,
-                debtToEquity = debtSummary,
-                promoterHoldingPostIssue = igDetails?.freshVsOfs?.ifBlank { "Check how much of the company founders still keep after the IPO (50%+ is reassuring)." } ?: "Check how much of the company founders still keep after the IPO (50%+ is reassuring).",
-                businessMoat = igDetails?.rawKeyFacts?.ifBlank { "Check what makes customers stay loyal to $cleanName over competitors before holding for 3–5+ years." } ?: "Check what makes customers stay loyal to $cleanName over competitors before holding for 3–5+ years.",
-                drhpRisks = listOf(
-                    "Wait for at least 1–2 quarterly results after listing if you are a beginner buying for 3–5+ years.",
-                    "Unofficial grey market hype (GMP) reflects short-term buzz, not long-term business strength."
-                )
+            longTermVerdictReasons = buildDeterministicLongTermReasons(
+                companyName = cleanName,
+                goodForLongTerm = directLongTermVerdict,
+                series = series,
+                peers = directPeers,
+                scorecard = directScorecard
             ),
+            scorecard = directScorecard,
             citations = citations,
             modelUsed = modelLabel,
             aiGrounded = false
         )
+    }
+
+    private fun parseSubscriptionHistory(arr: JSONArray?): List<IpoSubscriptionDayPoint> {
+        if (arr == null || arr.length() == 0) return emptyList()
+        val list = mutableListOf<IpoSubscriptionDayPoint>()
+        for (i in 0 until arr.length()) {
+            val o = arr.optJSONObject(i) ?: continue
+            val day = o.optString("dayLabel", "").trim().ifBlank { "Day ${i + 1}" }
+            val date = o.optString("dateLabel", "").trim()
+            val qib = o.optDouble("qibMultiple", 0.0).let { if (it.isNaN() || it < 0.0) 0.0 else it }
+            val nii = o.optDouble("niiMultiple", 0.0).let { if (it.isNaN() || it < 0.0) 0.0 else it }
+            val retail = o.optDouble("retailMultiple", 0.0).let { if (it.isNaN() || it < 0.0) 0.0 else it }
+            val total = o.optDouble("totalMultiple", 0.0).let { if (it.isNaN() || it < 0.0) 0.0 else it }
+            if (qib <= 0.0 && nii <= 0.0 && retail <= 0.0 && total <= 0.0) continue
+            list.add(
+                IpoSubscriptionDayPoint(
+                    dayLabel = day,
+                    dateLabel = date,
+                    qibMultiple = qib,
+                    niiMultiple = nii,
+                    retailMultiple = retail,
+                    totalMultiple = total
+                )
+            )
+        }
+        return list.distinctBy { it.dayLabel }.take(6)
+    }
+
+    private fun parseGmpDailyTrend(arr: JSONArray?, upperPriceInr: Double): List<IpoGmpTrendPoint> {
+        if (arr == null || arr.length() == 0) return emptyList()
+        val raw = mutableListOf<IpoGmpTrendPoint>()
+        for (i in 0 until arr.length()) {
+            val o = arr.optJSONObject(i) ?: continue
+            val date = o.optString("dateLabel", "").trim()
+            val gmp = o.optDouble("gmpInr", Double.NaN)
+            if (date.isBlank() || gmp.isNaN()) continue
+            val pct = if (o.has("gmpPercent") && !o.isNull("gmpPercent")) {
+                o.optDouble("gmpPercent", Double.NaN).takeIf { !it.isNaN() }
+            } else if (upperPriceInr > 0.0) {
+                (gmp / upperPriceInr) * 100.0
+            } else null
+            val est = if (o.has("estimatedListingInr") && !o.isNull("estimatedListingInr")) {
+                o.optDouble("estimatedListingInr", Double.NaN).takeIf { !it.isNaN() && it > 0.0 }
+            } else if (upperPriceInr > 0.0) {
+                upperPriceInr + gmp
+            } else null
+            raw.add(
+                IpoGmpTrendPoint(
+                    dateLabel = date,
+                    gmpInr = gmp,
+                    gmpPercent = pct,
+                    estimatedListingInr = est,
+                    deltaInr = 0.0,
+                    lastUpdatedLabel = o.optString("lastUpdatedLabel", "").trim()
+                )
+            )
+        }
+        val deduped = raw.distinctBy { it.dateLabel }.takeLast(12)
+        return deduped.mapIndexed { idx, pt ->
+            val delta = if (idx == 0) 0.0 else pt.gmpInr - deduped[idx - 1].gmpInr
+            pt.copy(deltaInr = delta)
+        }
+    }
+
+    private fun buildSubscriptionTrendNote(
+        companyName: String,
+        history: List<IpoSubscriptionDayPoint>,
+        qibLive: String,
+        niiLive: String,
+        retailLive: String,
+        totalLive: String
+    ): String {
+        val latest = history.lastOrNull()
+        val prev = if (history.size >= 2) history[history.lastIndex - 1] else null
+        return when {
+            latest != null && prev != null -> {
+                val jump = latest.totalMultiple - prev.totalMultiple
+                val qibLead = if (latest.qibMultiple >= latest.retailMultiple && latest.qibMultiple >= 1.0) {
+                    "Institutional (QIB) bidding is leading demand"
+                } else if (latest.retailMultiple >= 1.0) {
+                    "Retail investor participation is active"
+                } else {
+                    "Subscription is still building across categories"
+                }
+                String.format(
+                    Locale.US,
+                    "%s reached %.2fx overall on %s (%+.2fx vs %s). %s (QIB %.2fx • NII %.2fx • Retail %.2fx).",
+                    companyName, latest.totalMultiple, latest.dayLabel, jump, prev.dayLabel,
+                    qibLead, latest.qibMultiple, latest.niiMultiple, latest.retailMultiple
+                )
+            }
+            latest != null -> String.format(
+                Locale.US,
+                "Live %s bidding: Total %.2fx (QIB %.2fx • NII %.2fx • Retail %.2fx).",
+                latest.dayLabel, latest.totalMultiple, latest.qibMultiple, latest.niiMultiple, latest.retailMultiple
+            )
+            totalLive != "TBA" || qibLive != "TBA" || retailLive != "TBA" ->
+                "Live InvestorGain subscription: Total $totalLive (QIB $qibLive • NII $niiLive • Retail $retailLive)."
+            else ->
+                "Day-by-day QIB, NII & Retail bidding updates automatically once the IPO bidding window opens."
+        }
+    }
+
+    private fun buildGmpTrendNote(
+        companyName: String,
+        trend: List<IpoGmpTrendPoint>,
+        resolvedGmpText: String
+    ): String {
+        if (trend.size >= 2) {
+            val first = trend.first()
+            val latest = trend.last()
+            val netChange = latest.gmpInr - first.gmpInr
+            val lastChange = latest.deltaInr
+            val direction = when {
+                netChange > 0.5 -> String.format(Locale.US, "rose by +₹%.0f", netChange)
+                netChange < -0.5 -> String.format(Locale.US, "cooled off by -₹%.0f", kotlin.math.abs(netChange))
+                else -> "stayed steady"
+            }
+            val recentNote = when {
+                lastChange > 0.5 -> String.format(Locale.US, "Latest update moved up +₹%.0f.", lastChange)
+                lastChange < -0.5 -> String.format(Locale.US, "Latest update dipped -₹%.0f.", kotlin.math.abs(lastChange))
+                else -> "Latest daily update was unchanged."
+            }
+            return String.format(
+                Locale.US,
+                "%s GMP %s from ₹%.0f (%s) to ₹%.0f (%s). %s",
+                companyName, direction, first.gmpInr, first.dateLabel, latest.gmpInr, latest.dateLabel, recentNote
+            )
+        }
+        if (trend.size == 1) {
+            val only = trend.first()
+            return String.format(
+                Locale.US,
+                "Latest recorded GMP is ₹%.0f on %s. Additional daily points will plot automatically as InvestorGain posts new updates.",
+                only.gmpInr, only.dateLabel
+            )
+        }
+        return "Current live GMP: $resolvedGmpText. Day-by-day GMP bars appear automatically once multi-day grey market quotes are published."
     }
 
     private fun parsePeerComparisons(arr: JSONArray?, ipoName: String): List<IpoPeerMetricRow> {
@@ -1285,29 +1607,169 @@ class FinancialIntelligenceRepository(
     private fun buildFallbackLongTermSummary(
         companyName: String,
         goodForLongTerm: String,
-        series: List<IpoFinancialPeriod>
+        series: List<IpoFinancialPeriod>,
+        peers: List<IpoPeerMetricRow> = emptyList()
     ): String {
         val latest = series.lastOrNull()
         val first = series.firstOrNull()
+        val subjectPeer = peers.firstOrNull { it.isIpoSubject }
         val profitNote = when {
             latest != null && first != null && series.size >= 2 && latest.profitCrores > 0 && latest.revenueCrores >= first.revenueCrores ->
-                "$companyName is profitable and its total sales have grown from ₹${String.format(Locale.US, "%.1f", first.revenueCrores)} Cr to ₹${String.format(Locale.US, "%.1f", latest.revenueCrores)} Cr."
+                "$companyName is profitable and grew sales from ₹${String.format(Locale.US, "%.1f", first.revenueCrores)} Cr to ₹${String.format(Locale.US, "%.1f", latest.revenueCrores)} Cr."
             latest != null && latest.profitCrores > 0 ->
-                "$companyName is currently making a profit (₹${String.format(Locale.US, "%.1f", latest.profitCrores)} Cr in ${latest.periodLabel})."
+                "$companyName earned ₹${String.format(Locale.US, "%.1f", latest.profitCrores)} Cr in net profit in ${latest.periodLabel}."
             latest != null && latest.profitCrores < 0 ->
-                "$companyName reported a loss in its latest filing (${latest.periodLabel}), which adds risk for long-term beginners."
+                "$companyName posted a net loss of ₹${String.format(Locale.US, "%.1f", kotlin.math.abs(latest.profitCrores))} Cr in ${latest.periodLabel}, which makes long-term holding riskier."
             else ->
-                "Full multi-year sales and profit history for $companyName is still limited."
+                "Full multi-year audited sales and profit figures for $companyName are not fully published yet."
+        }
+        val balanceNote = when {
+            subjectPeer?.debtToEquity != null && subjectPeer.debtToEquity <= 0.5 ->
+                " Company loans are also comfortably low (${String.format(Locale.US, "%.2f", subjectPeer.debtToEquity)}x)."
+            subjectPeer?.debtToEquity != null && subjectPeer.debtToEquity > 1.2 ->
+                " Loans are relatively heavy (${String.format(Locale.US, "%.2f", subjectPeer.debtToEquity)}x), which can squeeze profits in tough years."
+            else -> ""
         }
         val guidance = when {
             goodForLongTerm.equals("Yes", ignoreCase = true) ->
-                "For a 3–5+ year horizon, the business shows encouraging fundamentals—just make sure you are comfortable holding through market ups and downs."
+                "We chose \"Good for 3–5+ Yrs\" because real business growth and financial stability support patient holding."
             goodForLongTerm.equals("No", ignoreCase = true) ->
-                "For beginners looking to hold 3–5+ years, it is safer to skip for now and wait until the company proves steady profits and fair pricing."
+                "We chose \"Risky for Long Term\" because either profits aren't proven yet or valuation/risk factors outweigh the reward for beginners."
             else ->
-                "For a 3–5+ year hold, beginners can let the IPO list first and watch 1–2 quarters of results before investing at a calmer price."
+                "We chose \"Wait for Better Price\" because watching 1–2 post-listing quarters lets beginners confirm steady growth without overpaying on Day 1."
         }
-        return "$profitNote $guidance"
+        return "$profitNote$balanceNote $guidance"
+    }
+
+    private fun buildDeterministicLongTermReasons(
+        companyName: String,
+        goodForLongTerm: String,
+        series: List<IpoFinancialPeriod>,
+        peers: List<IpoPeerMetricRow>,
+        scorecard: FundamentalScorecard
+    ): List<String> {
+        val reasons = mutableListOf<String>()
+        val latest = series.lastOrNull()
+        val first = series.firstOrNull()
+
+        // 1. Sales & Profit Trend
+        when {
+            latest != null && first != null && series.size >= 2 && latest.profitCrores > 0.0 && latest.revenueCrores >= first.revenueCrores -> {
+                reasons.add(
+                    String.format(
+                        Locale.US,
+                        "Sales grew from ₹%.1f Cr (%s) to ₹%.1f Cr (%s) while staying profitable (₹%.1f Cr profit) — showing real customer demand.",
+                        first.revenueCrores, first.periodLabel, latest.revenueCrores, latest.periodLabel, latest.profitCrores
+                    )
+                )
+            }
+            latest != null && latest.profitCrores > 0.0 -> {
+                reasons.add(
+                    String.format(
+                        Locale.US,
+                        "$companyName is profitable (₹%.1f Cr in %s), though a longer multi-year track record helps confirm consistency.",
+                        latest.profitCrores, latest.periodLabel
+                    )
+                )
+            }
+            latest != null && latest.profitCrores < 0.0 -> {
+                reasons.add(
+                    String.format(
+                        Locale.US,
+                        "$companyName posted a net loss of ₹%.1f Cr in %s — holding a loss-making company for 3–5+ years carries higher downside risk.",
+                        kotlin.math.abs(latest.profitCrores), latest.periodLabel
+                    )
+                )
+            }
+            else -> {
+                reasons.add("Multi-year audited sales and profit history isn't fully disclosed yet, making it harder to judge 5-year reliability today.")
+            }
+        }
+
+        // 2. Price Fairness vs Listed Rivals
+        val subject = peers.firstOrNull { it.isIpoSubject }
+        val competitors = peers.filter { !it.isIpoSubject }
+        val avgPeerPe = competitors.mapNotNull { it.peRatio }.takeIf { it.isNotEmpty() }?.average()
+        if (subject?.peRatio != null && avgPeerPe != null && avgPeerPe > 0.0) {
+            when {
+                subject.peRatio <= avgPeerPe * 1.05 -> reasons.add(
+                    String.format(
+                        Locale.US,
+                        "Share price looks fair compared to listed rivals (P/E %.1fx vs peer average %.1fx), leaving room for long-term upside.",
+                        subject.peRatio, avgPeerPe
+                    )
+                )
+                else -> reasons.add(
+                    String.format(
+                        Locale.US,
+                        "IPO share price is more expensive than listed rivals (P/E %.1fx vs peer average %.1fx), so waiting for a post-listing dip reduces the chance of overpaying.",
+                        subject.peRatio, avgPeerPe
+                    )
+                )
+            }
+        } else if (scorecard.peVsPeers.isNotBlank() && !scorecard.peVsPeers.lowercase().contains("not published")) {
+            reasons.add("Price check: ${scorecard.peVsPeers}")
+        }
+
+        // 3. Profit per ₹100 Invested (ROE) & Loan Safety
+        if (subject?.roePercent != null) {
+            if (subject.roePercent >= 15.0) {
+                reasons.add(
+                    String.format(
+                        Locale.US,
+                        "Strong business efficiency: earns about ₹%.1f profit for every ₹100 of owners' money (%.1f%% ROE).",
+                        subject.roePercent, subject.roePercent
+                    )
+                )
+            } else {
+                reasons.add(
+                    String.format(
+                        Locale.US,
+                        "Modest profit efficiency: earns about ₹%.1f per ₹100 of owners' money (%.1f%% ROE), below the 15%% comfort benchmark.",
+                        subject.roePercent, subject.roePercent
+                    )
+                )
+            }
+        }
+        if (subject?.debtToEquity != null) {
+            if (subject.debtToEquity <= 0.5) {
+                reasons.add(
+                    String.format(
+                        Locale.US,
+                        "Low company loans (%.2fx Debt-to-Equity) give a sturdy safety cushion during slow market years.",
+                        subject.debtToEquity
+                    )
+                )
+            } else if (subject.debtToEquity > 1.2) {
+                reasons.add(
+                    String.format(
+                        Locale.US,
+                        "Heavier loans (%.2fx Debt-to-Equity) mean more profits go toward interest payments if sales slow down.",
+                        subject.debtToEquity
+                    )
+                )
+            }
+        }
+
+        // 4. Closing beginner takeaway aligned to the chosen verdict
+        if (reasons.size < 3) {
+            val topRisk = scorecard.drhpRisks.firstOrNull()?.takeIf { it.isNotBlank() }
+            if (topRisk != null) {
+                reasons.add("Key watchpoint: $topRisk")
+            } else {
+                reasons.add(
+                    when {
+                        goodForLongTerm.equals("Yes", ignoreCase = true) ->
+                            "Overall fundamentals align with patient 3–5+ year compounding if you can stay invested through market swings."
+                        goodForLongTerm.equals("No", ignoreCase = true) ->
+                            "For first-time investors, waiting until profits and balance-sheet strength improve is safer than locking money in early."
+                        else ->
+                            "Letting listing-day excitement settle for 1–2 quarters helps beginners buy at a calmer, fairer price."
+                    }
+                )
+            }
+        }
+        return reasons.take(4)
     }
 
     private fun parseFinancialPeriods(arr: JSONArray?): List<IpoFinancialPeriod> {
@@ -1483,7 +1945,7 @@ class FinancialIntelligenceRepository(
         val btcRss = btcNewsDeferred.await()
         val btcRaw = liveDataFetcher.fetchBitcoinMetrics(btcRss)
 
-        val (macroEnriched, btcEnriched, aiEnhanced) = enrichGlobalAndBtcWithLlm(
+        val enriched = enrichGlobalAndBtcWithLlm(
             todayDisplay = LiveDataFetcher.todayIstDisplay(),
             indices = indices,
             macroRss = macroRss,
@@ -1493,14 +1955,26 @@ class FinancialIntelligenceRepository(
 
         val snapshot = GlobalMarketSnapshot(
             indices = indices,
-            macroNews = macroEnriched,
-            bitcoin = btcEnriched,
-            aiEnhanced = aiEnhanced,
+            macroNews = enriched.macroNews,
+            bitcoin = enriched.bitcoin,
+            aiEnhanced = enriched.aiEnhanced,
+            googleSearchGrounded = enriched.googleSearchGrounded,
+            googleSearchQueries = enriched.searchQueries,
+            googleSearchCitations = enriched.searchCitations,
             updatedAtMs = System.currentTimeMillis()
         )
         cache.put(cacheKey, snapshot)
         snapshot
     }
+
+    private data class GlobalEnrichResult(
+        val macroNews: List<MacroNewsItem>,
+        val bitcoin: BitcoinMetrics,
+        val aiEnhanced: Boolean,
+        val googleSearchGrounded: Boolean = false,
+        val searchQueries: List<String> = emptyList(),
+        val searchCitations: List<NewsCitation> = emptyList()
+    )
 
     private suspend fun enrichGlobalAndBtcWithLlm(
         todayDisplay: String,
@@ -1508,7 +1982,7 @@ class FinancialIntelligenceRepository(
         macroRss: List<NewsCitation>,
         btcMetrics: BitcoinMetrics,
         model: FreeLlmModel
-    ): Triple<List<MacroNewsItem>, BitcoinMetrics, Boolean> {
+    ): GlobalEnrichResult {
         val defaultMacro = macroRss.take(6).map { n ->
             MacroNewsItem(
                 headline = n.title,
@@ -1521,8 +1995,8 @@ class FinancialIntelligenceRepository(
             )
         }
 
-        if (!openRouterClient.hasValidApiKey() || (macroRss.isEmpty() && btcMetrics.newsItems.isEmpty())) {
-            return Triple(defaultMacro, btcMetrics, false)
+        if (macroRss.isEmpty() && btcMetrics.newsItems.isEmpty() && !model.usesGeminiSearch) {
+            return GlobalEnrichResult(defaultMacro, btcMetrics, false)
         }
 
         val indicesSummary = indices.joinToString(" | ") {
@@ -1536,7 +2010,7 @@ class FinancialIntelligenceRepository(
         }.joinToString("\n")
 
         val prompt = """
-            Today's live date is $todayDisplay. All headlines below are verified within the last 72 hours.
+            Today's live date is $todayDisplay. Use live Google Search alongside the verified 72-hour headlines below to interpret how today's global markets, US Fed/macro cues, crude oil, and Bitcoin flows impact Indian equities (Nifty 50, FIIs, USD/INR).
             Live Global Indices: $indicesSummary
             Live Bitcoin: $${String.format(Locale.US, "%.0f", btcMetrics.priceUsd)} (${String.format(Locale.US, "%+.2f%%", btcMetrics.change24hPercent)} 24h)
 
@@ -1552,17 +2026,13 @@ class FinancialIntelligenceRepository(
             - btcSentiment: one of "BULLISH / ACCUMULATION", "NEUTRAL / RANGEBOUND", "RISK-OFF / FEAR"
         """.trimIndent()
 
-        val resp = openRouterClient.complete(
-            messages = listOf(
-                OpenRouterChatMessage("system", "Return strictly valid JSON."),
-                OpenRouterChatMessage("user", prompt)
-            ),
-            preferredModel = model,
-            expectJson = true
-        )
+        val unified = completeIntelligenceJson(
+            systemPrompt = "You are ProfitEarn's global macro and crypto desk. Ground impacts in live Google Search and the provided headlines. Return strictly valid JSON.",
+            userPrompt = prompt,
+            model = model
+        ).getOrNull() ?: return GlobalEnrichResult(defaultMacro, btcMetrics, false)
 
-        val json = resp.getOrNull()?.content?.let { openRouterClient.extractJsonObject(it) }
-            ?: return Triple(defaultMacro, btcMetrics, false)
+        val json = unified.json
 
         val macroMap = mutableMapOf<Int, Pair<String, String>>()
         val mArr = json.optJSONArray("macroImpacts")
@@ -1611,7 +2081,14 @@ class FinancialIntelligenceRepository(
             }
         )
 
-        return Triple(finalMacro, finalBtc, true)
+        return GlobalEnrichResult(
+            macroNews = finalMacro,
+            bitcoin = finalBtc,
+            aiEnhanced = true,
+            googleSearchGrounded = unified.googleSearchGrounded,
+            searchQueries = unified.searchQueries,
+            searchCitations = unified.searchCitations
+        )
     }
 
     // --- 4. Module C: Falling Stocks & Root-Cause Tracker (Strict 72h Freshness) ---
@@ -1654,10 +2131,12 @@ class FinancialIntelligenceRepository(
             }
         }.awaitAll().toMap()
 
-        val (reports, aiGrounded) = synthesizeFallingStocks(candidates, newsPerStock, model)
+        val synthesized = synthesizeFallingStocks(candidates, newsPerStock, model)
         val snapshot = FallingStocksSnapshot(
-            reports = reports,
-            aiGrounded = aiGrounded,
+            reports = synthesized.reports,
+            aiGrounded = synthesized.aiGrounded,
+            googleSearchGrounded = synthesized.googleSearchGrounded,
+            googleSearchQueries = synthesized.searchQueries,
             updatedAtMs = System.currentTimeMillis()
         )
         cache.put(cacheKey, snapshot)
@@ -1693,20 +2172,27 @@ class FinancialIntelligenceRepository(
         )
         val news = newsDeferred.await()
 
-        val (reports, _) = synthesizeFallingStocks(
+        val synthesized = synthesizeFallingStocks(
             quotes = listOf(quote),
             newsMap = mapOf(quote.symbol to news),
             model = model
         )
-        reports.first()
+        synthesized.reports.first()
     }
+
+    private data class FallingEnrichResult(
+        val reports: List<FallingStockReport>,
+        val aiGrounded: Boolean,
+        val googleSearchGrounded: Boolean = false,
+        val searchQueries: List<String> = emptyList()
+    )
 
     private suspend fun synthesizeFallingStocks(
         quotes: List<TickerQuote>,
         newsMap: Map<String, List<NewsCitation>>,
         model: FreeLlmModel
-    ): Pair<List<FallingStockReport>, Boolean> {
-        if (quotes.isEmpty()) return emptyList<FallingStockReport>() to false
+    ): FallingEnrichResult {
+        if (quotes.isEmpty()) return FallingEnrichResult(emptyList(), false)
 
         fun fallbackReports(): List<FallingStockReport> = quotes.map { q ->
             val cites = newsMap[q.symbol].orEmpty()
@@ -1737,15 +2223,11 @@ class FinancialIntelligenceRepository(
                 internationalCatalystHighlight = if (badge == "International / Macro Trigger") {
                     "Global / foreign macro cue flagged in latest 72h headlines."
                 } else {
-                    "Review attached 72h news sources or add OPENROUTER_API_KEY for AI international trigger attribution."
+                    "Review attached 72h news sources or refresh for live Google Search catalyst attribution."
                 },
                 citations = cites,
                 aiGrounded = false
             )
-        }
-
-        if (!openRouterClient.hasValidApiKey()) {
-            return fallbackReports() to false
         }
 
         val todayDisplay = LiveDataFetcher.todayIstDisplay()
@@ -1755,29 +2237,25 @@ class FinancialIntelligenceRepository(
         }.joinToString("\n")
 
         val prompt = """
-            Today is $todayDisplay. Analyze why each stock below is moving/falling using ONLY the live price, volume, and verified 72-hour news headlines provided.
-            Explicitly identify any INTERNATIONAL catalysts (US tariffs, weak US/European client demand, global commodity swings, foreign brokerage downgrades, or global supply-chain/geopolitical disruptions).
+            Today is $todayDisplay. Analyze why each stock below is moving/falling using live Google Search and the verified 72-hour news headlines provided.
+            Explicitly identify any INTERNATIONAL catalysts (US tariffs, weak US/European client demand, global commodity swings, foreign brokerage downgrades, or global supply-chain/geopolitical disruptions) as well as SEBI filings, earnings, or block deals.
             Return strict JSON with key "stocks" containing an array matching indices:
             - index (int)
             - catalystBadge: strictly one of "International / Macro Trigger", "Earnings Miss", "Regulatory / SEBI Action", "Block Deal / Promoter Selling", "Sector Headwind"
-            - rootCauseBreakdown: 2-3 clear sentences connecting price move to exact 72h news events (or noting broad market rotation if no company-specific 72h news exists)
+            - rootCauseBreakdown: 2-3 clear sentences connecting price move to exact live / 72h news events (or noting broad market rotation if no company-specific news exists)
             - internationalCatalystHighlight: 1 crisp sentence naming the exact international trigger (or stating "No direct international catalyst reported in the last 72 hours.")
 
             STOCKS:
             $inputBlock
         """.trimIndent()
 
-        val resp = openRouterClient.complete(
-            messages = listOf(
-                OpenRouterChatMessage("system", "Return strictly valid JSON."),
-                OpenRouterChatMessage("user", prompt)
-            ),
-            preferredModel = model,
-            expectJson = true
-        )
+        val unified = completeIntelligenceJson(
+            systemPrompt = "You are ProfitEarn's equity sell-off & catalyst analyst. Use live Google Search to verify breaking stock catalysts. Return strictly valid JSON.",
+            userPrompt = prompt,
+            model = model
+        ).getOrNull() ?: return FallingEnrichResult(fallbackReports(), false)
 
-        val json = resp.getOrNull()?.content?.let { openRouterClient.extractJsonObject(it) }
-        val arr = json?.optJSONArray("stocks") ?: return fallbackReports() to false
+        val arr = unified.json.optJSONArray("stocks") ?: return FallingEnrichResult(fallbackReports(), false)
 
         val byIdx = mutableMapOf<Int, JSONObject>()
         for (i in 0 until arr.length()) {
@@ -1787,7 +2265,12 @@ class FinancialIntelligenceRepository(
 
         val reports = quotes.mapIndexed { idx, q ->
             val o = byIdx[idx]
-            val cites = newsMap[q.symbol].orEmpty()
+            val rssCites = newsMap[q.symbol].orEmpty()
+            val mergedCites = if (quotes.size == 1) {
+                (unified.searchCitations + rssCites).distinctBy { it.url }.take(10)
+            } else {
+                rssCites
+            }
             FallingStockReport(
                 ticker = q.symbol,
                 companyName = q.displayName,
@@ -1797,13 +2280,20 @@ class FinancialIntelligenceRepository(
                 changePercent = q.changePercent,
                 volumeSpikeRatio = q.volumeSpikeRatio,
                 catalystBadge = o?.optString("catalystBadge", "Sector Headwind") ?: "Sector Headwind",
-                rootCauseBreakdown = o?.optString("rootCauseBreakdown", cites.firstOrNull()?.title ?: "Monitoring intraday move.") ?: "",
+                rootCauseBreakdown = o?.optString("rootCauseBreakdown", rssCites.firstOrNull()?.title ?: "Monitoring intraday move.") ?: "",
                 internationalCatalystHighlight = o?.optString("internationalCatalystHighlight", "No direct international catalyst reported in the last 72 hours.") ?: "",
-                citations = cites,
+                citations = mergedCites,
+                googleSearchQueries = if (quotes.size == 1) unified.searchQueries else emptyList(),
+                googleSearchGrounded = unified.googleSearchGrounded,
                 aiGrounded = o != null
             )
         }
-        return reports to true
+        return FallingEnrichResult(
+            reports = reports,
+            aiGrounded = true,
+            googleSearchGrounded = unified.googleSearchGrounded,
+            searchQueries = unified.searchQueries
+        )
     }
 
     // --- 5. Module D: FII / FPI in India Radar (Live NSE + Multi-Portal Cash Tables + Fresh RSS) ---
@@ -2119,13 +2609,13 @@ class FinancialIntelligenceRepository(
             )
         }
 
-        if (!openRouterClient.hasValidApiKey() || (rssHeadlines.isEmpty() && liveData.dailyRows.isEmpty())) {
+        if (rssHeadlines.isEmpty() && liveData.dailyRows.isEmpty() && !model.usesGeminiSearch) {
             return directFallbackSnapshot()
         }
 
         val todayDisplay = LiveDataFetcher.todayIstDisplay()
         val exchangeBlock = if (liveData.dailyRows.isEmpty()) {
-            "Direct exchange cash rows unavailable; rely on headlines below."
+            "Direct exchange cash rows unavailable; use live Google Search and headlines below."
         } else {
             liveData.dailyRows.take(7).joinToString("\n") { r ->
                 String.format(
@@ -2143,8 +2633,8 @@ class FinancialIntelligenceRepository(
 
         val prompt = """
             Today is $todayDisplay. You are ProfitEarn's FII / FPI India Flow Desk.
-            Using ONLY the LIVE EXCHANGE CASH DATA and FRESH NEWS HEADLINES below, synthesize the institutional flow commentary, sector rotation (inflows vs outflows), and stocks seeing FII/FPI buying or bulk/block deals.
-            CRITICAL: Never invent ₹ Crore numbers. Ground daily/weekly/monthly numbers strictly in the exchange data or headlines below.
+            Using the LIVE EXCHANGE CASH DATA, live Google Search, and FRESH NEWS HEADLINES below, synthesize the institutional flow commentary, sector rotation (inflows vs outflows), and stocks seeing FII/FPI buying or bulk/block deals.
+            CRITICAL: Never invent ₹ Crore numbers. Ground daily/weekly/monthly numbers strictly in the exchange data, verified Google Search provisional NSE/NSDL figures, or headlines below.
 
             LIVE EXCHANGE FII/DII CASH SESSIONS (₹ Crores):
             $exchangeBlock
@@ -2161,18 +2651,14 @@ class FinancialIntelligenceRepository(
             - activeStocks: array of 0 to 4 objects { "companyName": string, "ticker": string, "activityType": string ("Bulk Deal"|"Block Deal"|"FPI Stake Increase"|"FII Buying"|"FII Selling"), "detailNote": string, "sourceIndex": 1-based int }
         """.trimIndent()
 
-        val resp = openRouterClient.complete(
-            messages = listOf(
-                OpenRouterChatMessage("system", "Return strictly valid JSON. Never fabricate FII/DII crore numbers if absent."),
-                OpenRouterChatMessage("user", prompt)
-            ),
-            preferredModel = model,
-            expectJson = true,
+        val unified = completeIntelligenceJson(
+            systemPrompt = "Return strictly valid JSON. Use live Google Search to verify Indian FII/DII sector flows and bulk deals. Never fabricate FII/DII crore numbers if absent.",
+            userPrompt = prompt,
+            model = model,
             temperature = 0.15
-        )
+        ).getOrNull() ?: return directFallbackSnapshot()
 
-        val json = resp.getOrNull()?.content?.let { openRouterClient.extractJsonObject(it) }
-            ?: return directFallbackSnapshot()
+        val json = unified.json
 
         fun mergePeriod(verified: FiiDiiFlowPeriod, key: String): FiiDiiFlowPeriod {
             val o = json.optJSONObject(key)
@@ -2225,7 +2711,7 @@ class FinancialIntelligenceRepository(
             for (i in 0 until stocksArr.length()) {
                 val o = stocksArr.optJSONObject(i) ?: continue
                 val srcIdx = (o.optInt("sourceIndex", 1) - 1).coerceIn(0, (rssHeadlines.size - 1).coerceAtLeast(0))
-                val cite = rssHeadlines.getOrNull(srcIdx)
+                val cite = rssHeadlines.getOrNull(srcIdx) ?: unified.searchCitations.firstOrNull()
                 stocks.add(
                     FiiActiveStockItem(
                         companyName = o.optString("companyName", "Indian Equity"),
@@ -2242,6 +2728,7 @@ class FinancialIntelligenceRepository(
         val finalInflows = parseSectors("inflowSectors", "INFLOW").ifEmpty { rssInflows }
         val finalOutflows = parseSectors("outflowSectors", "OUTFLOW").ifEmpty { rssOutflows }
         val finalStocks = stocks.ifEmpty { directFallbackSnapshot().activeStocks }
+        val mergedHeadlines = (unified.searchCitations + allCitations).distinctBy { it.url }.take(16)
 
         return FiiDiiRadarSnapshot(
             periods = listOf(
@@ -2252,7 +2739,9 @@ class FinancialIntelligenceRepository(
             inflowSectors = finalInflows,
             outflowSectors = finalOutflows,
             activeStocks = finalStocks,
-            headlines = allCitations,
+            headlines = mergedHeadlines,
+            googleSearchQueries = unified.searchQueries,
+            googleSearchGrounded = unified.googleSearchGrounded,
             aiGrounded = true,
             updatedAtMs = System.currentTimeMillis()
         )
@@ -2279,7 +2768,14 @@ class FinancialIntelligenceRepository(
             aiEnhanced = false
         )
         val fallingSnap = fallingDeferred.await() ?: FallingStocksSnapshot(emptyList(), false)
-        val fiiSnap = fiiDeferred.await() ?: FiiDiiRadarSnapshot(emptyList(), emptyList(), emptyList(), emptyList(), emptyList(), false)
+        val fiiSnap = fiiDeferred.await() ?: FiiDiiRadarSnapshot(
+            periods = emptyList(),
+            inflowSectors = emptyList(),
+            outflowSectors = emptyList(),
+            activeStocks = emptyList(),
+            headlines = emptyList(),
+            aiGrounded = false
+        )
 
         val sb = StringBuilder()
         sb.appendLine("LIVE RESEARCH DOSSIER — DATE: $todayDisplay ($todayIso IST)")
@@ -2342,35 +2838,43 @@ class FinancialIntelligenceRepository(
         sb.toString()
     }
 
-    fun streamCopilotResponse(
+    fun streamCopilotEvents(
         history: List<OpenRouterChatMessage>,
         systemContext: String,
         model: FreeLlmModel
-    ): Flow<String> {
+    ): Flow<GeminiStreamEvent> {
         val todayDisplay = LiveDataFetcher.todayIstDisplay()
         val todayIso = LiveDataFetcher.todayIstIso()
-        val fullMessages = buildList {
-            add(
-                OpenRouterChatMessage(
-                    role = "system",
-                    content = """
-                        TODAY'S LIVE DATE IS: $todayDisplay ($todayIso IST).
-                        You are ProfitEarn Copilot, a clear, friendly institutional Indian IPO and Global Market research analyst powered exclusively by $0 free OpenRouter models.
-                        Grounding & Presentation Rules:
-                        1. Ground every number, IPO date, GMP estimate, FII flow, Bitcoin price, and stock sell-off catalyst strictly in the LIVE CONTEXT provided below.
-                        2. Never cite stale months-old news or claim closed IPOs are open today ($todayDisplay). If no IPO is open today, state that clearly and highlight confirmed upcoming IPOs.
-                        3. Write in clean, polished, human-readable English organized into short numbered sections (for example: "1. Today's Open IPOs", "2. Global Market & Bitcoin Pulse"). Under each section, use concise bullet points starting with "- " and put key numbers or labels in bold (**like this**).
-                        4. STRICT FORMATTING BAN: NEVER output markdown tables (no "|---|---|" pipes), NEVER output horizontal divider lines ("---", "===", "***"), NEVER use hashtag headings ("###"), and NEVER clutter sentences with raw slash chains like "Apply / Avoid / Neutral" — write naturally instead.
-                        5. Include source names and dates cleanly in parentheses when citing news, and never claim to be a SEBI-registered advisor.
+        val useOpenRouterForCopilot = openRouterClient.hasValidApiKey()
+        val systemPrompt = """
+            TODAY'S LIVE DATE IS: $todayDisplay ($todayIso IST).
+            You are ProfitEarn Copilot, a clear, friendly institutional Indian IPO, Dividend, and Global Market research analyst.
+            Grounding & Presentation Rules:
+            1. Ground every number, IPO date, GMP estimate, peer ratio, dividend ex-date, FII flow, Bitcoin price, and stock sell-off catalyst strictly in the LIVE APP CONTEXT provided below.
+            2. Never cite stale months-old news or claim closed IPOs are open today ($todayDisplay). If no IPO is open today, state that clearly and highlight confirmed upcoming IPOs.
+            3. Write in clean, polished, human-readable English organized into short numbered sections (for example: "1. Today's Open IPOs", "2. Global Market & Bitcoin Pulse"). Under each section, use concise bullet points starting with "- " and put key numbers or labels in bold (**like this**).
+            4. STRICT FORMATTING BAN: NEVER output markdown tables (no "|---|---|" pipes), NEVER output horizontal divider lines ("---", "===", "***"), NEVER use hashtag headings ("###"), and NEVER clutter sentences with raw slash chains like "Apply / Avoid / Neutral" — write naturally instead.
+            5. Include source names and dates cleanly in parentheses when citing news, and never claim to be a SEBI-registered advisor.
 
-                        LIVE APP CONTEXT:
-                        $systemContext
-                    """.trimIndent()
-                )
-            )
-            addAll(history)
+            LIVE APP CONTEXT:
+            $systemContext
+        """.trimIndent()
+
+        // Always route Copilot through OpenRouter $0 free-tier models when configured so Gemini quota limits never block Copilot chat
+        if (useOpenRouterForCopilot) {
+            val openRouterModel = if (model.usesGeminiSearch) FreeLlmModel.OPENROUTER_FREE else model
+            val fullMessages = buildList {
+                add(OpenRouterChatMessage(role = "system", content = systemPrompt))
+                addAll(history)
+            }
+            return openRouterClient.streamChat(fullMessages, openRouterModel)
+                .map { delta -> GeminiStreamEvent.TextDelta(delta) }
         }
-        return openRouterClient.streamChat(fullMessages, model)
+
+        return geminiSearchClient.streamGroundedChat(
+            systemPrompt = systemPrompt,
+            history = history
+        )
     }
 
     suspend fun buildFreshStockDropContext(query: String): String {

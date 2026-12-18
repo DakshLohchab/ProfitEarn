@@ -20,7 +20,7 @@ class ThemePreferences(private val context: Context) {
 
     val selectedModelFlow: Flow<FreeLlmModel> = context.applicationContext.profitEarnDataStore.data
         .map { prefs ->
-            val saved = prefs[keySelectedModel] ?: FreeLlmModel.OPENROUTER_FREE.modelId
+            val saved = prefs[keySelectedModel] ?: FreeLlmModel.GEMINI_SEARCH.modelId
             FreeLlmModel.fromId(saved)
         }
 

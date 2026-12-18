@@ -69,10 +69,15 @@ import com.example.data.model.UiState
 import com.example.ui.components.ApiKeyNoticeBanner
 import com.example.ui.components.BeginnerSummaryAndTagsCard
 import com.example.ui.components.CitationChipRow
+import com.example.ui.components.GoogleSearchGroundingCard
 import com.example.ui.components.IpoFinancialsChartCard
+import com.example.ui.components.IpoGmpTrendCard
 import com.example.ui.components.IpoPeerComparisonCard
+import com.example.ui.components.IpoRiskRewardCard
+import com.example.ui.components.IpoSubscriptionTrackerCard
 import com.example.ui.components.LongTermBeginnerGuideCard
 import com.example.ui.components.ModuleHeaderRow
+import com.example.ui.components.OngoingIposSubscriptionTrackerCard
 import com.example.ui.components.ScoreGaugeCanvas
 import com.example.ui.components.SebiDisclaimerFooter
 import com.example.ui.components.VerdictPill
@@ -400,6 +405,12 @@ fun IpoHubScreen(
                                 }
                             }
                         } else {
+                            item(key = "ongoing_sub_tracker") {
+                                OngoingIposSubscriptionTrackerCard(
+                                    openIssues = openIssues,
+                                    onAnalyzeIpo = onAnalyzeIpo
+                                )
+                            }
                             items(openIssues, key = { it.id }) { issue ->
                                 val isWatched = watchedIds.contains(issue.id.lowercase()) ||
                                     watchedIds.contains(issue.companyName.lowercase())
@@ -800,7 +811,7 @@ fun IpoDeepDiveModal(
                             CircularProgressIndicator(color = extended.bullish)
                             Spacer(Modifier.height(12.dp))
                             Text(
-                                text = "Grounding GMP, QIB momentum & DRHP financials via OpenRouter free model…",
+                                text = "Grounding live GMP, peer ratios & SEBI filings via Gemini + Google Search…",
                                 style = MaterialTheme.typography.bodySmall,
                                 color = MaterialTheme.colorScheme.onSurfaceVariant
                             )
@@ -931,8 +942,44 @@ fun IpoDeepDiveModal(
                         }
                     }
 
+                    // Live QIB / NII / Retail Subscription Status Tracker & Day 1-3 Bidding Trends
+                    IpoSubscriptionTrackerCard(
+                        ipoName = v.ipoName,
+                        liveStatusLabel = v.liveStatusLabel,
+                        qibSubLive = v.qibSubLive,
+                        niiSubLive = v.niiSubLive,
+                        retailSubLive = v.retailSubLive,
+                        totalSubLive = v.totalSubLive,
+                        history = v.subscriptionHistory,
+                        note = v.subscriptionNote
+                    )
+
+                    // Day-by-Day GMP Increase / Decrease Trend Graph
+                    IpoGmpTrendCard(
+                        ipoName = v.ipoName,
+                        upperPriceInr = v.upperPriceInr,
+                        currentGmpText = v.expectedGainPercentRange,
+                        currentGmpPercent = v.gmpPercentEstimate,
+                        trend = v.gmpDailyTrend,
+                        note = v.gmpTrendNote
+                    )
+
+                    // Interactive Beginner Risk-to-Reward Calculator (Listing Gains vs Long-Term Safety)
+                    IpoRiskRewardCard(
+                        verdict = v,
+                        issueContext = issueContext
+                    )
+
                     // Beginner-Friendly Long-Term (3-5+ Years) Guide & Zero-Jargon Health Checks
                     LongTermBeginnerGuideCard(verdict = v)
+
+                    // Live Google Search Grounding Attribution & Search Queries
+                    if (v.googleSearchGrounded || v.googleSearchQueries.isNotEmpty()) {
+                        GoogleSearchGroundingCard(
+                            searchQueries = v.googleSearchQueries,
+                            citations = v.citations.filter { it.source.startsWith("Google Search") }
+                        )
+                    }
 
                     // Citations
                     if (v.citations.isNotEmpty()) {

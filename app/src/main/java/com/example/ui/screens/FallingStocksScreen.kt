@@ -53,6 +53,7 @@ import com.example.data.model.FallingStocksSnapshot
 import com.example.data.model.UiState
 import com.example.ui.components.ApiKeyNoticeBanner
 import com.example.ui.components.CitationChipRow
+import com.example.ui.components.GoogleSearchGroundingCard
 import com.example.ui.components.ModuleHeaderRow
 import com.example.ui.components.SebiDisclaimerFooter
 import com.example.ui.components.formatPrice
@@ -213,6 +214,13 @@ fun FallingStocksScreen(
                                 highlighted = true,
                                 onToggleWatchlist = { onToggleWatchlist(rep) }
                             )
+                            if (rep.googleSearchGrounded || rep.googleSearchQueries.isNotEmpty()) {
+                                GoogleSearchGroundingCard(
+                                    searchQueries = rep.googleSearchQueries,
+                                    citations = rep.citations.filter { it.source.startsWith("Google Search") },
+                                    compact = true
+                                )
+                            }
                         }
                     }
                 }
@@ -232,7 +240,7 @@ fun FallingStocksScreen(
                             CircularProgressIndicator(color = extended.bearish)
                             Spacer(Modifier.height(12.dp))
                             Text(
-                                text = "Scanning live NSE/BSE & global movers for sell-off triggers…",
+                                text = "Scanning live NSE/BSE & global movers via Google Search…",
                                 style = MaterialTheme.typography.bodySmall,
                                 color = MaterialTheme.colorScheme.onSurfaceVariant
                             )
@@ -254,6 +262,14 @@ fun FallingStocksScreen(
             }
 
             is UiState.Success -> {
+                if (fallingState.data.googleSearchGrounded || fallingState.data.googleSearchQueries.isNotEmpty()) {
+                    item {
+                        GoogleSearchGroundingCard(
+                            searchQueries = fallingState.data.googleSearchQueries,
+                            compact = true
+                        )
+                    }
+                }
                 items(fallingState.data.reports, key = { it.ticker }) { report ->
                     FallingStockCard(
                         report = report,
